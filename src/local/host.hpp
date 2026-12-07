@@ -48,7 +48,22 @@ struct HostPages {
         memfd = -1;
         bytes = 0;
     }
-    // On success *dmabuf is a DMA-BUF of the whole range, owned by the caller.
+    // On success *dmabuf is a new DMA-BUF of the whole range, owned by the caller.
+    int export_dmabuf(int* dmabuf) const {
+        const int device = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+        if (device < 0)
+            return -errno;
+        udmabuf_create create{};
+        create.memfd = uint32_t(memfd);
+        create.flags = UDMABUF_FLAGS_CLOEXEC;
+        create.size = bytes;
+        const int fd = ioctl(device, UDMABUF_CREATE, &create);
+        const int rc = fd < 0 ? -errno : 0;
+        close(device);
+        if (!rc)
+            *dmabuf = fd;
+        return rc;
+    }
     // A huge page is contiguous by construction; ordinary pages are contiguous
     // for the SSD only where an IOMMU presents them as one range.
     int allocate(size_t size, bool huge, int* dmabuf) {
@@ -63,19 +78,7 @@ struct HostPages {
         address = p;
         bytes = size;
         std::memset(p, 0, size);
-        const int device = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
-        if (device < 0)
-            return -errno;
-        udmabuf_create create{};
-        create.memfd = uint32_t(memfd);
-        create.flags = UDMABUF_FLAGS_CLOEXEC;
-        create.size = size;
-        const int fd = ioctl(device, UDMABUF_CREATE, &create);
-        const int rc = fd < 0 ? -errno : 0;
-        close(device);
-        if (!rc)
-            *dmabuf = fd;
-        return rc;
+        return export_dmabuf(dmabuf);
     }
     // Allocate and map for the SSD, preferring a huge page when asked.
     int allocate_mapped(int target, uint32_t controller, size_t size, bool prefer_huge, std::vector<uint64_t>& dma,

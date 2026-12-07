@@ -80,6 +80,10 @@ struct IoLink {
 // Pinned host pages that both the SSD and the GPU address, for GPUs without
 // DMA-BUF export. The GPU reaches them across PCIe. The context owns them.
 [[nodiscard]] int allocate_host_buffer(IoContext*, size_t bytes, IoBuffer*);
+// Lets this context's SSD address a host buffer that another context on the
+// same GPU allocated, so one page can serve several SSDs. The buffer keeps
+// its device address and gets this context's lkey. Close the owning context last.
+[[nodiscard]] int share_host_buffer(IoContext*, const IoBuffer& source, IoBuffer*);
 // Requests that name the lkey are rejected from now on.
 [[nodiscard]] int unregister_buffer(IoBuffer*);
 // Creates NVMe queue pair `qid`. A queue serves one link per target start.

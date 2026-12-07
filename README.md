@@ -40,7 +40,7 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | AMD HIP initiator | Linux x86-64, ROCm with `hipcc` and ROCr (`libhsa-runtime64`), a Radeon GPU that ROCm supports (default `gfx1201`, RDNA4), and a kernel with DMA-BUF export from `amdgpu` | `make -j hip` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
 | SSD target | Kernel build tree matching the running kernel, OFED for verbs or UBCORE for URMA. The local transport needs neither. | `make target TRANSPORT=verbs`, `make target TRANSPORT=urma` or `make target TRANSPORT=local` |
-| Protocol test | C++20 host compiler. Runs the same-host device protocol against a simulated SSD; no GPU or SSD needed. | `make test` |
+| Protocol test | C++20 host compiler. Runs the same-host device protocol and the stripe mapping against simulated SSDs; no GPU or SSD needed. | `make test` |
 | CUDA HBM target | Verbs target requirements plus the CUDA Toolkit | `make target-hbm` |
 
 ## Examples
@@ -171,6 +171,26 @@ Three environment variables select fallback paths, one step at a time:
 | `MFLASHKV_QUEUE_MEMORY=host` | Queues in pinned host memory. Use with the variable above, or when I/O times out. |
 | `MFLASHKV_DOORBELL=relay` | A host thread forwards doorbell values. Use when `open_link` reports `Operation not supported`. |
 
+#### Several SSDs as one block range
+
+[stripe_io](examples/cuda-local/stripe_io.cc) reads or writes consecutive blocks of a stripe over any number of SSDs, up to the module's limit of eight. The library splits each batch on the GPU: logical block `b` is block `b / N` on SSD `b % N`, as in RAID 0 with a 4 KiB stripe unit. The order of the controllers is part of the layout, so use the same order on every run. There is no redundancy. The usable size is `N` times the smallest SSD. [Stripe API](API_IOLINK.md#striping-across-ssds)
+
+> **Status:** the stripe code builds with `nvcc` 13.0 and its block mapping passes `make test` against simulated SSDs. It has not yet run on a GPU and SSDs.
+
+Load the target with every SSD, in matching order, then pass the controller indices. `COUNT` is the number of 4 KiB blocks; a write takes a file of exactly `COUNT * 4096` bytes.
+
+```sh
+sudo insmod target/mflashkv_target.ko bdfs="$BDF0,$BDF1,$BDF2,$BDF3" \
+    serials="$SERIAL0,$SERIAL1,$SERIAL2,$SERIAL3" queue_count=1 queue_depth=256
+sudo build/cuda-local/stripe_io write "$GPU" "$BLOCK" "$COUNT" "$INPUT_FILE" 0 1 2 3
+```
+
+```sh
+sudo build/cuda-local/stripe_io read "$GPU" "$BLOCK" "$COUNT" "$OUTPUT_FILE" 0 1 2 3
+```
+
+The three environment variables above apply. With `MFLASHKV_PAYLOAD=host`, every SSD addresses the same pinned host pages.
+
 ### AMD HIP
 
 The [read](examples/hip/read.cc) and [write](examples/hip/write.cc) examples run on one host that holds both the GPU and the SSD. There is no NIC, no endpoint file and no `target_ctl` step: the example opens `/dev/mflashkv_target`, creates the queue and owns the controller until it exits.
@@ -201,6 +221,12 @@ The [read](examples/hip/read.cc) and [write](examples/hip/write.cc) examples run
    ```
 
 4. The controller stops when the example exits. Unload and reload the module before the next run.
+
+Several SSDs can serve as one block range here as well. [stripe_io](examples/hip/stripe_io.cc) takes the same arguments as the [CUDA stripe example](#several-ssds-as-one-block-range) and follows the same layout and module setup; it compiles for `gfx1201` and has not yet run on a GPU and SSDs. Payload is GPU memory. `MFLASHKV_QUEUE_MEMORY` and `MFLASHKV_DOORBELL` apply as they do to the read and write examples.
+
+```sh
+sudo build/hip/gfx1201/stripe_io read "$GPU" "$BLOCK" "$COUNT" "$OUTPUT_FILE" 0 1 2 3
+```
 
 ### Restore the SSD
 

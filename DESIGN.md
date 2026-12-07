@@ -270,6 +270,33 @@ Design 1 is the choice for a cluster, where a shared SSD pool lets capacity grow
 
 The paper notes one limit that applies to both: on a typical server the SSDs have fewer PCIe lanes than the GPUs, so SSD bandwidth, not the transport, bounds how much KV can be fetched per layer.
 
+## Sizing: how many SSDs
+
+These are estimates worked from the layouts above, not measurements from the paper. The example is a model with 200 GB of weights and a context of one million tokens. The KV cache depends on the attention layout and the number of layers, not on the weight size, so the example assumes 80 layers; scale the figures by `layers / 80` for another model.
+
+| KV layout | Per token | 1M-token session | Sessions per 2 TB SSD |
+|---|---|---|---|
+| The paper's format: one 256-byte vector per token per layer | 20.5 KB | 20.5 GB | about 95 |
+| Conventional cache, grouped-query attention, 8 KV heads of 128, 16-bit | 0.33 MB | 330 GB | 6 |
+| Conventional cache, full multi-head attention, 8192 wide, 16-bit | 2.6 MB | 2.6 TB | none; one session needs two |
+
+The conventional rows show the size of the cache such a model would write. A dense-attention model still needs all of it in GPU memory at every step, so storing it on SSDs parks a session without extending its context. [Why this works only with sparse attention](#why-this-works-only-with-sparse-attention)
+
+For the paper's format, with 2 TB drives:
+
+| Question | Estimate |
+|---|---|
+| Drives for one 1M-token session | One, with room for about 95 sessions |
+| Sessions on four striped drives | About 390 |
+| GPU memory for the index of one session | 1.4 GB: 18 bytes per token per layer |
+| Reads per generated token if every block misses the cache | 10,240 reads of 4 KiB: 128 blocks in each of 80 layers, 42 MB in all |
+| Tokens per second one drive sustains at that worst case | About 100, for a drive that serves one million random reads per second |
+| Full rewrites of a session before a 1,200 TBW drive wears out | About 58,000 |
+
+Capacity is rarely what sets the drive count. More drives add read rate, which the worst-case row shows is the tighter limit, and they add it only when each drive has its own PCIe lanes: four drives behind a switch on four lanes share one drive's bandwidth. The model weights are not part of this budget, because they stay in GPU memory.
+
+Both same-host backends can present several SSDs as one block range. [Striping across SSDs](API_IOLINK.md#striping-across-ssds)
+
 ## Code map
 
 | Path | Contents |
@@ -281,6 +308,7 @@ The paper notes one limit that applies to both: on a typical server the SSDs hav
 | [src/ascend/](src/ascend/), [include/mflashkv/ascend.hpp](include/mflashkv/ascend.hpp) | Design 1 on Ascend |
 | [src/local/](src/local/) | Design 2 device protocol and host helpers, independent of any GPU SDK |
 | [src/cuda-local/](src/cuda-local/), [include/mflashkv/cuda_local.hpp](include/mflashkv/cuda_local.hpp) | Design 2 on CUDA |
+| [src/local/stripe.hpp](src/local/stripe.hpp), [include/mflashkv/cuda_local_stripe.hpp](include/mflashkv/cuda_local_stripe.hpp), [include/mflashkv/hip_stripe.hpp](include/mflashkv/hip_stripe.hpp) | Several same-host SSDs as one block range, on CUDA and AMD HIP |
 | [src/hip/](src/hip/), [include/mflashkv/hip.hpp](include/mflashkv/hip.hpp) | Design 2 on AMD HIP |
 | [include/mflashkv/local_uapi.h](include/mflashkv/local_uapi.h) | Design 2 kernel interface |
-| [tests/local_protocol_test.cc](tests/local_protocol_test.cc) | Design 2 protocol against a simulated SSD |
+| [tests/local_protocol_test.cc](tests/local_protocol_test.cc) | Design 2 protocol and striping against simulated SSDs |

@@ -8,7 +8,7 @@ The root README walks through target setup, endpoint exchange, block I/O and shu
 
 | Parameter | Behavior |
 |---|---|
-| `bdfs`, `serials` | Entries at the same index identify one controller. The module accepts up to eight NVMe PCI controllers with vendor ID `0x1e3b`, `0x144d` or Huawei `0x19e5` and uses namespace ID (NSID) 1. |
+| `bdfs`, `serials` | Entries at the same index identify one controller. The module accepts up to eight NVMe PCI controllers with vendor ID `0x1e3b`, Samsung `0x144d`, Phison `0x1987` or Huawei `0x19e5` and uses namespace ID (NSID) 1. |
 | `queue_depth`, `queue_depths` | The default depth is 256. Use the per-QID list to override individual depths. `queue_count` selects 1–160 NVMe I/O queue pairs per controller (default 160). The controller must support that count and the maximum configured depth. |
 
 Select the transport when building the SSD target. The verbs and URMA variants use `target_ctl stop INDEX` after the initiator exits; the [local variant](#same-host--local) has its own lifecycle. Endpoint files contain access keys and must stay private.

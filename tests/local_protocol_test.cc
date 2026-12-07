@@ -1,12 +1,15 @@
 // Runs the same-host device protocol on CPU threads against a simulated NVMe
-// queue pair. Lanes are threads and the barrier is std::barrier. The SSD
-// model treats each DMA address as a host pointer.
+// queue pair, and the striping code against several of them. Lanes are
+// threads and the barrier is std::barrier. The SSD model treats each DMA
+// address as a host pointer.
 #include "../src/local/protocol.hpp"
+#include "../src/local/stripe.hpp"
 #include <atomic>
 #include <barrier>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -266,6 +269,139 @@ void test_timeout() {
         REQUIRE(rig.results[i].code == IoCode::TransportError);
     REQUIRE(rig.link.statistics.nvme_submitted == 8);
 }
+
+// Several simulated SSDs behind one logical block range. Every drive maps the
+// same payload under its own lkey.
+struct StripeRig {
+    static constexpr uint32_t kLogicalKey = 5;
+    uint32_t drives, capacity, lanes;
+    std::vector<std::unique_ptr<Rig>> rigs;
+    std::vector<IoRequest> items, requests;
+    std::vector<IoStatus> drive_results, results;
+    std::vector<uint32_t> origin, counts, lkeys;
+    uint32_t count = 0;
+    StripeMap map;
+    RequestView view;
+
+    StripeRig(uint32_t drives_, uint32_t capacity_, uint32_t lanes_)
+        : drives(drives_), capacity(capacity_), lanes(lanes_), items(size_t(drives_) * capacity_),
+          requests(capacity_), drive_results(size_t(drives_) * capacity_), results(capacity_),
+          origin(size_t(drives_) * capacity_), counts(drives_), lkeys(size_t(drives_) * kMaxBuffers) {
+        for (uint32_t d = 0; d < drives; ++d) {
+            rigs.push_back(std::make_unique<Rig>(256, capacity, 3));
+            auto& rig = *rigs[d];
+            rig.buffers[2] = {};
+            rig.buffers[d] = {reinterpret_cast<uintptr_t>(base()), capacity, rigs[0]->dma.data()};
+            lkeys[d * kMaxBuffers + kLogicalKey - 1] = d + 1;
+            rig.batch = {&rig.link, {&items[size_t(d) * capacity], &counts[d], capacity},
+                         &drive_results[size_t(d) * capacity]};
+        }
+        map.drives = drives;
+        map.capacity = capacity;
+        map.block_count = rigs[0]->link.block_count * drives;
+        map.items = items.data();
+        map.results = drive_results.data();
+        map.origin = origin.data();
+        map.counts = counts.data();
+        map.lkeys = lkeys.data();
+        view = {requests.data(), &count, capacity};
+    }
+    uint8_t* base() { return rigs[0]->base; }
+    uint8_t* page(uint32_t i) { return base() + size_t(i) * kBlockBytes; }
+    void request(uint32_t i, uint64_t block, uint32_t page_index) {
+        requests[i] = {block, page(page_index), kLogicalKey};
+    }
+    const uint8_t* disk(uint64_t block) const { return rigs[block % drives]->disk(block / drives); }
+    uint64_t submitted() const {
+        uint64_t total = 0;
+        for (const auto& rig : rigs)
+            total += rig->link.statistics.nvme_submitted;
+        return total;
+    }
+    template <class Body> void run_lanes(Body body) {
+        std::barrier<> barrier(lanes);
+        std::vector<std::thread> threads;
+        for (uint32_t rank = 0; rank < lanes; ++rank)
+            threads.emplace_back([&, rank] { body(Lane{rank, lanes}, [&] { barrier.arrive_and_wait(); }); });
+        for (auto& t : threads)
+            t.join();
+    }
+    void run(Operation op) {
+        // Not a final status: every request must receive one.
+        for (auto& s : results)
+            s.code = IoCode::Pending;
+        for (uint32_t d = 0; d < drives; ++d) {
+            std::vector<uint32_t> offsets(lanes);
+            run_lanes([&](Lane L, auto sync) { scatter(map, d, view, L, offsets.data(), sync); });
+        }
+        for (auto& rig : rigs)
+            rig->run(op);
+        for (uint32_t d = 0; d < drives; ++d)
+            run_lanes([&](Lane L, auto) { gather(map, d, view, results.data(), L); });
+    }
+};
+
+void test_stripe(uint32_t drives, uint32_t lanes) {
+    const uint32_t n = 700;
+    StripeRig stripe(drives, n, lanes);
+    const auto block = [](uint32_t i) { return 11 + uint64_t(i) * 3; };
+    for (uint32_t i = 0; i < n; ++i) {
+        std::memset(stripe.page(i), int(i * 7 + 1), kBlockBytes);
+        stripe.request(i, block(i), i);
+    }
+    stripe.count = n;
+    stripe.run(Operation::Write);
+    uint32_t total = 0;
+    for (uint32_t d = 0; d < drives; ++d) {
+        // Each drive keeps the order of the logical batch.
+        for (uint32_t j = 1; j < stripe.counts[d]; ++j)
+            REQUIRE(stripe.origin[size_t(d) * n + j - 1] < stripe.origin[size_t(d) * n + j]);
+        total += stripe.counts[d];
+    }
+    REQUIRE(total == n);
+    for (uint32_t i = 0; i < n; ++i) {
+        REQUIRE(stripe.results[i].code == IoCode::Success);
+        REQUIRE(stripe.disk(block(i))[9] == uint8_t(i * 7 + 1));
+    }
+    // Read back into the pages in reverse order.
+    std::memset(stripe.base(), 0, size_t(n) * kBlockBytes);
+    for (uint32_t i = 0; i < n; ++i)
+        stripe.request(i, block(i), n - 1 - i);
+    stripe.run(Operation::Read);
+    for (uint32_t i = 0; i < n; ++i) {
+        REQUIRE(stripe.results[i].code == IoCode::Success);
+        REQUIRE(stripe.page(n - 1 - i)[4095] == uint8_t(i * 7 + 1));
+    }
+
+    // An invalid request stops the wave on its own drive only.
+    const auto expect_drive_rejected = [&](uint32_t bad) {
+        const uint64_t drive = stripe.requests[bad].block_id % drives;
+        stripe.count = 40;
+        stripe.run(Operation::Read);
+        for (uint32_t i = 0; i < 40; ++i)
+            REQUIRE(stripe.results[i].code ==
+                    (stripe.requests[i].block_id % drives == drive ? IoCode::NotCompleted : IoCode::Success));
+    };
+    stripe.request(9, stripe.map.block_count, 9); // first block past the range
+    expect_drive_rejected(9);
+    stripe.request(9, block(9), 9);
+    stripe.requests[9].lkey = 6; // no drive registered it
+    expect_drive_rejected(9);
+    stripe.requests[9].lkey = kMaxBuffers + 1;
+    expect_drive_rejected(9);
+    stripe.request(9, block(9), 9);
+
+    const uint64_t before = stripe.submitted();
+    stripe.count = n + 1; // beyond capacity
+    stripe.run(Operation::Read);
+    for (uint32_t i = 0; i < n; ++i)
+        REQUIRE(stripe.results[i].code == IoCode::NotCompleted);
+    stripe.count = 0;
+    stripe.run(Operation::Read);
+    REQUIRE(stripe.submitted() == before);
+    for (const auto& rig : stripe.rigs)
+        REQUIRE(!rig->link.fault);
+}
 } // namespace
 
 int main() {
@@ -277,6 +413,9 @@ int main() {
     test_rejections();
     test_nvme_error();
     test_timeout();
+    for (uint32_t drives : {1u, 2u, 3u, 4u, 8u})
+        for (uint32_t lanes : {1u, 7u, 64u})
+            test_stripe(drives, lanes);
     std::puts("local protocol: all tests passed");
     return 0;
 }

@@ -135,6 +135,28 @@ Neither backend uses a device clock. `ContextOptions::max_polls` bounds the stal
 
 `ContextOptions::doorbell` and `ContextOptions::queue_memory` select how doorbell values reach the SSD and where the queues live. Queues default to GPU memory. With `DoorbellPath::Direct` the GPU writes the SSD's registers and no host thread exists. With `DoorbellPath::Relay`, `relay_idle_us` sets how long the forwarding thread sleeps between scans once doorbells stop arriving; zero keeps a core spinning for the lowest latency.
 
+### Striping across SSDs
+
+[hip_stripe.hpp](include/mflashkv/hip_stripe.hpp) and [cuda_local_stripe.hpp](include/mflashkv/cuda_local_stripe.hpp) present several SSDs as one block range. Logical block `b` is block `b / N` on drive `b % N`, where `N` is the number of drives and the drive order is the order of `StripeOptions::controllers`. `Stripe::block_count` is `N` times the smallest drive. Examples: [HIP](examples/hip/stripe_io.cc), [CUDA](examples/cuda-local/stripe_io.cc)
+
+1. Call `hip::open_stripe` with the controller indices, one QID and the largest request count of a batch. It creates a context and a link per drive and owns those controllers until `close_stripe`.
+2. Call `register_stripe_buffer`, or on CUDA `allocate_stripe_host_buffer`. Each maps the same memory for every drive and returns one `lkey`, valid for this stripe only.
+3. Fill a `StripeBatch` with the same device arrays as an `IoBatch`, with logical block numbers and no link. Enqueue `submit_stripe`, then `finish_stripe` with the same batch.
+
+```cpp
+int read_stripe(mflashkv::hip::Stripe* stripe, const mflashkv::hip::StripeBatch& batch, hipStream_t stream) {
+    int rc = mflashkv::hip::submit_stripe(stripe, batch, stream, mflashkv::Operation::Read);
+    if (rc) return rc;
+    return mflashkv::hip::finish_stripe(stripe, batch, stream);
+}
+```
+
+Submit sorts the requests into one batch per drive on the GPU, in scratch memory of `N * capacity` entries that the stripe allocates, and issues them together. Finish completes every drive and copies each status to `results[i]` of the request it describes. The rules for counts, graph replay and results above apply unchanged, and a stripe runs one batch per execution.
+
+Drives fail independently. An invalid request rejects the wave it falls in on its own drive, and a faulted drive reports `TransportError` for its own requests, while the other drives complete theirs.
+
+On CUDA, `cuda_local::share_host_buffer` is the building block for host payload: it lets a second context's SSD address a buffer from `allocate_host_buffer`.
+
 ### Cleanup
 
 Wait for device work, then call `hip::close_context` before freeing payload memory. It stops the SSD controller and releases every link and registration. The kernel keeps its own reference to mapped GPU memory until the controller has stopped. Reload the target module before creating another context on that SSD.

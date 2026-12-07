@@ -224,6 +224,31 @@ int allocate_host_buffer(IoContext* c, size_t bytes, IoBuffer* out) {
     return 0;
 }
 
+int share_host_buffer(IoContext* c, const IoBuffer& source, IoBuffer* out) {
+    const auto* owner = source.context;
+    if (!c || !out || out->context || !owner || owner == c || owner->options.gpu != c->options.gpu ||
+        !source.host || !source.view.lkey || source.view.lkey > kMaxBuffers)
+        return -EINVAL;
+    const auto& pages = owner->host_buffers[source.view.lkey - 1];
+    if (pages.address != source.host)
+        return -EINVAL;
+    uint32_t index = 0, handle = 0;
+    if (int rc = free_entry(c, &index))
+        return rc;
+    int dmabuf = -1;
+    if (int rc = pages.export_dmabuf(&dmabuf))
+        return rc;
+    std::vector<uint64_t> dma;
+    const int rc = local::map_range(c->fd, c->options.controller, dmabuf, 0, pages.bytes, dma, &handle);
+    close(dmabuf);
+    if (rc)
+        return rc;
+    if (int e = publish_buffer(c, index, source.view.address, dma, out))
+        return e;
+    out->host = source.host;
+    return 0;
+}
+
 int unregister_buffer(IoBuffer* buffer) {
     if (!buffer || !buffer->context || !buffer->view.lkey || buffer->view.lkey > kMaxBuffers)
         return -EINVAL;
