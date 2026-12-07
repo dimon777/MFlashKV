@@ -2,7 +2,7 @@
 
 The `mflashkv_target.ko` module manages the NVMe controller directly and needs exclusive access to an offline device. Before takeover, run `getconf PAGESIZE` on the SSD host and confirm it reports 4096. Verify the PCI bus, device and function (BDF), serial number and all namespaces on the controller. Check for active mounts, swap and other users, and record the native driver binding. Unbinding the native driver removes filesystem access through this controller. For the effects of takeover, writes and driver restoration, see [SSD access while the target module is active](../README.md#ssd-access-while-the-target-module-is-active).
 
-The root README walks through target setup, endpoint exchange, block I/O and shutdown for the [CUDA](../README.md#cuda) and [Ascend](../README.md#ascend) examples.
+The root README walks through target setup, endpoint exchange, block I/O and shutdown for the [CUDA](../README.md#cuda), [Ascend](../README.md#ascend), [same-host CUDA](../README.md#cuda-same-host) and [AMD HIP](../README.md#amd-hip) examples.
 
 ## Shared controller parameters
 
@@ -11,7 +11,7 @@ The root README walks through target setup, endpoint exchange, block I/O and shu
 | `bdfs`, `serials` | Entries at the same index identify one controller. The module accepts up to eight NVMe PCI controllers with vendor ID `0x1e3b`, `0x144d` or Huawei `0x19e5` and uses namespace ID (NSID) 1. |
 | `queue_depth`, `queue_depths` | The default depth is 256. Use the per-QID list to override individual depths. `queue_count` selects 1–160 NVMe I/O queue pairs per controller (default 160). The controller must support that count and the maximum configured depth. |
 
-Select the transport when building the SSD target. Both variants use `target_ctl stop INDEX` after the initiator exits. Endpoint files contain access keys and must stay private.
+Select the transport when building the SSD target. The verbs and URMA variants use `target_ctl stop INDEX` after the initiator exits; the [local variant](#same-host--local) has its own lifecycle. Endpoint files contain access keys and must stay private.
 
 | | CUDA / verbs | Ascend / URMA |
 |---|---|---|
@@ -48,3 +48,30 @@ Build against the UBCORE and UDMA headers and symbols from the running kernel. C
 Export each QID to a new file with `target/target_ctl prepare-urma INDEX QID endpoint.bin`. The endpoint carries NVMe geometry, SSD DMA addresses and a UDMA segment EID, extent, token ID and token value. If the file write fails after the queue is prepared, stop and reinitialize the target before preparing that QID again. [URMA endpoint format](../include/mflashkv/urma_uapi.h)
 
 The driver registers coherent allocations and `pci_iomap` mappings with UBCORE `non_pin=1` and a kernel context. SQ and payload segments allow reads and writes. CQ allows reads. Each doorbell has a logical extent of four bytes and allows reads and writes. **The hardware grant covers an entire page, including adjacent doorbells.** Give these tokens only to the trusted queue owner. STOP revokes segments before freeing queues or unmapping BAR. If revocation fails, the mappings stay live for recovery.
+
+## Same host / local
+
+Build with `make target TRANSPORT=local`. The module needs no NIC and no OFED. It rejects `hca`, `ssd_hcas` and `gid_index`, and accepts at most 255 queues per controller. The shared controller parameters above apply unchanged.
+
+The initiator process drives the module through `/dev/mflashkv_target` and needs `CAP_SYS_RAWIO`. [Local interface](../include/mflashkv/local_uapi.h)
+
+| Step | Behavior |
+|---|---|
+| `MFLASHKV_LOCAL_MAP` | Attaches a DMA-BUF range to the SSD, pins it and returns one SSD DMA address per 4 KiB page. A controller holds up to 64 ranges. The first call makes the calling file the controller's owner. |
+| `MFLASHKV_LOCAL_QUEUE` | Creates one NVMe queue pair inside a mapped range. The SQ and CQ must each be contiguous in the SSD's address space; a fragmented range fails with `EXDEV`. The caller zeroes the queue memory first. |
+| `mmap` | Maps the uncached BAR page that holds the queue's two doorbells. **The page also contains adjacent queues' doorbells.** |
+| Owner exit or `target_ctl stop INDEX` | Revokes the doorbell mappings, disables the controller, then unpins every range. A revoked mapping raises `SIGBUS` on access. |
+
+A queue serves one link per module load. Unload and reload the module after the owner exits.
+
+Queue and payload memory come from the initiator and never from DRAM allocated by the module. With GPU memory, `amdgpu` decides where the pinned pages live: in VRAM when the platform permits peer DMA between the SSD and the GPU, otherwise in system memory. Either way the SSD receives valid addresses and the GPU keeps the same pointer.
+
+### What to verify first
+
+This transport has been compile-tested only. On the first hardware run, check these in order:
+
+1. **Memory export (CUDA).** `register_buffer` or `open_link` failing with `ENOTSUP` means the GPU or driver cannot export DMA-BUFs. Set `MFLASHKV_PAYLOAD=host` and `MFLASHKV_QUEUE_MEMORY=host` to keep both in pinned host memory.
+2. **Doorbells.** CUDA writes the registers from the GPU by default; `MFLASHKV_DOORBELL=relay` moves that to a host thread and isolates doorbell problems. HIP uses the host thread by default; `MFLASHKV_DOORBELL=direct` asks the HIP runtime for the direct path and is expected to fail with `ENOTSUP`.
+3. **Completion visibility.** The GPU polls CQ entries that the SSD writes by DMA while the kernel runs. If reads time out with `IoCode` 3 although the SSD completed them, the GPU is reading stale data. Try `MFLASHKV_QUEUE_MEMORY=host`, which places the queues in pinned host memory.
+4. **Command visibility.** The SSD must see the GPU's SQ stores before the doorbell arrives. A controller that reports invalid opcodes, or times out on the first command, points here; the host queue option applies as well.
+5. **Queue contiguity.** `EXDEV` from `open_link` means the 2 MiB queue allocation was fragmented in the SSD's address space. Host queues use a huge page when one is reserved.

@@ -4,6 +4,7 @@
 [![Paper: PDF](https://img.shields.io/badge/Paper-PDF-B45309.svg)](docs/MFlashKV-MiniMax.pdf)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg?logo=cplusplus&logoColor=white)](Makefile)
 [![CUDA: SM90+](https://img.shields.io/badge/CUDA-SM90%2B-4C7100.svg?logo=nvidia&logoColor=76B900)](#build)
+[![HIP: gfx1201](https://img.shields.io/badge/HIP-gfx1201-ED1C24.svg?logo=amd&logoColor=white)](#amd-hip)
 [![Ascend: 950 AIV](https://img.shields.io/badge/Ascend-950_AIV-CF0A2C.svg?logo=huawei&logoColor=white)](#ascend)
 [![NVMe: 4 KiB](https://img.shields.io/badge/NVMe-4_KiB-6F42C1.svg)](API_IOLINK.md)
 
@@ -15,8 +16,10 @@ MFlashKV lets accelerator kernels read and write 4 KiB blocks on an NVMe SSD. Ea
 |---|---|---|
 | [NVIDIA CUDA](#cuda) | A GPU warp drives a RoCEv2 RC queue pair through DOCA GPUNetIO. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA API](include/mflashkv/cuda.hpp) |
 | [Ascend 950 AIV](#ascend) | An AIV drives a dedicated UDMA queue to segments exported by a local CPU URMA endpoint. | [Batch descriptors](include/mflashkv/batch.hpp), [Ascend API](include/mflashkv/ascend.hpp) |
+| [NVIDIA CUDA, same host](#cuda-same-host) | No NIC. A GPU on the SSD's host writes NVMe commands into the queue, rings the SSD's doorbells and receives each block directly. | [Batch descriptors](include/mflashkv/batch.hpp), [CUDA local API](include/mflashkv/cuda_local.hpp) |
+| [AMD HIP](#amd-hip) | No NIC. A GPU on the SSD's host writes NVMe commands into the queue and the SSD transfers each block directly to or from GPU memory. | [Batch descriptors](include/mflashkv/batch.hpp), [HIP API](include/mflashkv/hip.hpp) |
 
-The application owns payload memory and chooses the link for each request. Both backends accept the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda` and `mflashkv::ascend` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
+The application owns payload memory and chooses the link for each request. Every backend accepts the same descriptor array, device-side request counts and per-request status layout. Shared descriptors live in `mflashkv`. The `mflashkv::cuda`, `mflashkv::cuda_local`, `mflashkv::ascend` and `mflashkv::hip` APIs supply connection setup and kernel launch on their native streams. [API and ownership](API_IOLINK.md) · [Transport design](DESIGN.md)
 
 ## SSD access while the target module is active
 
@@ -33,8 +36,11 @@ Run `make` to list the available targets. Each initiator target builds its libra
 | Component | Requirements | Command |
 |---|---|---|
 | CUDA initiator | Linux x86-64, Hopper or newer GPU, RoCEv2 NIC supported by DOCA GPUNetIO verbs, C++17, CUDA Toolkit, DOCA 3.4, libibverbs and libmlx5 development files, and GPUDirect RDMA peer-memory support for GPU buffer registration | `make -j cuda DEPTH=256` |
+| CUDA same-host initiator | Linux, any CUDA GPU, C++17, CUDA Toolkit. No NIC, DOCA or OFED. GPU payload memory needs DMA-BUF export, which requires NVIDIA's open kernel modules; host payload memory works without it. | `make -j cuda-local` |
+| AMD HIP initiator | Linux x86-64, ROCm with `hipcc` and ROCr (`libhsa-runtime64`), a Radeon GPU that ROCm supports (default `gfx1201`, RDNA4), and a kernel with DMA-BUF export from `amdgpu` | `make -j hip` |
 | Ascend initiator | Linux AArch64, Ascend 950 AIV, UDMA, CANN with Bisheng, matching ACLSHMEM source and library, HCCP headers, libRA and liburma | `make -j ascend` |
-| SSD target | Kernel build tree matching the running kernel, OFED for verbs or UBCORE for URMA | `make target TRANSPORT=verbs` or `make target TRANSPORT=urma` |
+| SSD target | Kernel build tree matching the running kernel, OFED for verbs or UBCORE for URMA. The local transport needs neither. | `make target TRANSPORT=verbs`, `make target TRANSPORT=urma` or `make target TRANSPORT=local` |
+| Protocol test | C++20 host compiler. Runs the same-host device protocol against a simulated SSD; no GPU or SSD needed. | `make test` |
 | CUDA HBM target | Verbs target requirements plus the CUDA Toolkit | `make target-hbm` |
 
 ## Examples
@@ -126,6 +132,76 @@ The [read](examples/ascend/read.cc) and [write](examples/ascend/write.cc) exampl
    run_block build/ascend/write input.bin
    ```
 
+### CUDA, same host
+
+The [read](examples/cuda-local/read.cc) and [write](examples/cuda-local/write.cc) examples run on one host that holds both the GPU and the SSD. There is no NIC, no endpoint file and no `target_ctl` step: the example opens `/dev/mflashkv_target`, creates the queue and owns the controller until it exits.
+
+> **Status:** the kernel module builds against Linux 6.14, the library and examples build with `nvcc` 12.2, and the device protocol passes `make test` against a simulated SSD. The backend has not yet run on a GPU and SSD. [What to verify first](target/README.md#what-to-verify-first)
+
+1. Build the library and examples in `build/cuda-local/`. Set `CUDA` if the toolkit is not in `/usr/local/cuda`.
+
+   ```sh
+   make -j cuda-local
+   ```
+
+2. Build and load the local target. It takes the SSD only; `hca` and `gid_index` are rejected.
+
+   ```sh
+   make target TRANSPORT=local
+   sudo insmod target/mflashkv_target.ko bdfs="$SSD_BDF" serials="$SSD_SERIAL" queue_count=1 queue_depth=256
+   ```
+
+3. Run one command with `CAP_SYS_RAWIO`. `CONTROLLER` is the SSD's index in `bdfs` and `QID` is 1. A read saves the block to `$OUTPUT_FILE`. A write overwrites the selected block with exactly 4096 bytes from `$INPUT_FILE`.
+
+   ```sh
+   sudo build/cuda-local/read "$GPU" 0 1 "$BLOCK" "$OUTPUT_FILE"
+   ```
+
+   ```sh
+   sudo build/cuda-local/write "$GPU" 0 1 "$BLOCK" "$INPUT_FILE"
+   ```
+
+4. The controller stops when the example exits. Unload and reload the module before the next run.
+
+Three environment variables select fallback paths, one step at a time:
+
+| Variable | Effect |
+|---|---|
+| `MFLASHKV_PAYLOAD=host` | Payload in pinned host memory. Use when `register_buffer` reports `Operation not supported`, which means the GPU or driver cannot export DMA-BUFs. |
+| `MFLASHKV_QUEUE_MEMORY=host` | Queues in pinned host memory. Use with the variable above, or when I/O times out. |
+| `MFLASHKV_DOORBELL=relay` | A host thread forwards doorbell values. Use when `open_link` reports `Operation not supported`. |
+
+### AMD HIP
+
+The [read](examples/hip/read.cc) and [write](examples/hip/write.cc) examples run on one host that holds both the GPU and the SSD. There is no NIC, no endpoint file and no `target_ctl` step: the example opens `/dev/mflashkv_target`, creates the queue and owns the controller until it exits.
+
+> **Status:** the kernel module builds against Linux 6.14, the HIP sources compile for `gfx1201`, and the device protocol passes `make test` against a simulated SSD. The backend has not yet run on a GPU and SSD. [What to verify first](target/README.md#what-to-verify-first)
+
+1. Build the library and examples in `build/hip/gfx1201/`. Set `ROCM` if ROCm is not in `/opt/rocm`, and `ARCH` for another GPU family.
+
+   ```sh
+   make -j hip
+   ```
+
+2. Build and load the local target. It takes the SSD only; `hca` and `gid_index` are rejected.
+
+   ```sh
+   make target TRANSPORT=local
+   sudo insmod target/mflashkv_target.ko bdfs="$SSD_BDF" serials="$SSD_SERIAL" queue_count=1 queue_depth=256
+   ```
+
+3. Run one command with `CAP_SYS_RAWIO`. `CONTROLLER` is the SSD's index in `bdfs` and `QID` is 1. A read saves the block to `$OUTPUT_FILE`. A write overwrites the selected block with exactly 4096 bytes from `$INPUT_FILE`.
+
+   ```sh
+   sudo build/hip/gfx1201/read "$GPU" 0 1 "$BLOCK" "$OUTPUT_FILE"
+   ```
+
+   ```sh
+   sudo build/hip/gfx1201/write "$GPU" 0 1 "$BLOCK" "$INPUT_FILE"
+   ```
+
+4. The controller stops when the example exits. Unload and reload the module before the next run.
+
 ### Restore the SSD
 
-After the initiator exits, run `target/target_ctl stop 0` on the SSD host. Once STOP succeeds, wait for any HBM owner to exit, unload `mflashkv_target`, rebind the native NVMe driver and verify the device identity. If STOP fails, keep the module and its active memory in place, resolve the error and retry.
+After the initiator exits, run `target/target_ctl stop 0` on the SSD host. The local transport stops the controller when its owner exits, so start from the unload step. Once STOP succeeds, wait for any HBM owner to exit, unload `mflashkv_target`, rebind the native NVMe driver and verify the device identity. If STOP fails, keep the module and its active memory in place, resolve the error and retry.

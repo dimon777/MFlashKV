@@ -11,8 +11,10 @@ KBUILD_EXTRA_SYMBOLS := $(OFED)/Module.symvers
 endif
 else ifeq ($(TRANSPORT),urma)
 ccflags-y += -DMFLASHKV_TARGET_URMA
+else ifeq ($(TRANSPORT),local)
+ccflags-y += -DMFLASHKV_TARGET_LOCAL
 else
-$(error TRANSPORT must be verbs or urma)
+$(error TRANSPORT must be verbs, urma or local)
 endif
 ccflags-y += -I$(src)/../include
 all:

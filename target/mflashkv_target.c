@@ -1,4 +1,5 @@
 /* Per-SSD DRAM or imported GPU DMA-BUF + RC target. Offline lab SSDs.
+ * TRANSPORT=local drops the NIC: a same-host accelerator owns the queues.
  * No CPU per-I/O proxy. HBM ownership is tied to the importing file.
  * Device hot-unplug is not supported in this controlled experiment.
  */
@@ -14,12 +15,15 @@
 #include <linux/atomic.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
+#include <linux/version.h>
 #ifdef MFLASHKV_TARGET_URMA
 #include <linux/inet.h>
 #include <linux/random.h>
 #include <ub/urma/ubcore_api.h>
 #include <ub/urma/ubcore_uapi.h>
 #include "mflashkv/urma_uapi.h"
+#elif defined(MFLASHKV_TARGET_LOCAL)
+#include "mflashkv/local_uapi.h"
 #else
 #include <rdma/ib_verbs.h>
 #include <rdma/ib_cache.h>
@@ -105,7 +109,7 @@ static_assert((MFLASHKV_QOS_HIGH<<1)==NVME_SQ_PRIO_HIGH);
 static_assert((MFLASHKV_QOS_LOW<<1)==NVME_SQ_PRIO_LOW);
 
 
-#ifndef MFLASHKV_TARGET_URMA
+#if !defined(MFLASHKV_TARGET_URMA) && !defined(MFLASHKV_TARGET_LOCAL)
 struct kt_mr {
     struct ib_mr *mr;
     dma_addr_t dma;
@@ -139,7 +143,7 @@ struct kt_target {
     struct ubcore_device *ubdev;
     struct ubcore_target_seg *segments[MFLASHKV_URMA_REGIONS];
     struct mflashkv_urma_endpoint urma_ep;
-#else
+#elif !defined(MFLASHKV_TARGET_LOCAL)
     struct ib_device *ibdev;
     struct ib_pd *pd;
     struct ib_cq *cq;
@@ -432,6 +436,8 @@ free:
 }
 #ifdef MFLASHKV_TARGET_URMA
 #include "transport_urma.h"
+#elif defined(MFLASHKV_TARGET_LOCAL)
+#include "transport_local.h"
 #else
 #include "transport_verbs.h"
 #endif
@@ -443,6 +449,9 @@ static int target_stop(unsigned int index)
     int ret;
     lockdep_assert_held(&target_lock);
     for(i=0;i<queue_count;i++){ret=transport_stop(&targets[index][i]);if(ret)return ret;}
+#ifdef MFLASHKV_TARGET_LOCAL
+    local_revoke_doorbells(index);
+#endif
     if(t->running) {
         writel(0,t->bar+NVME_REG_CC);ret=wait_ready(t,false);pci_clear_master(t->ssd);
         if(ret){ret=pci_reset_function(t->ssd);if(ret)return ret;}
@@ -461,6 +470,9 @@ static int target_stop(unsigned int index)
         q->data_chunks=0;
         if(q->queues){dma_free_coherent(&t->ssd->dev,q->queue_bytes,q->queues,q->queues_dma);q->queues=NULL;}
     }
+#ifdef MFLASHKV_TARGET_LOCAL
+    local_release_maps(index);
+#endif
     if(t->admin)dma_free_coherent(&t->ssd->dev,3*PAGE_SIZE,t->admin,t->admin_dma);
     if(t->bar)pci_iounmap(t->ssd,t->bar);
     if(t->claimed)pci_release_region(t->ssd,0);
@@ -480,6 +492,10 @@ static long target_ioctl(struct file *f,unsigned int cmd,unsigned long arg)
 #ifdef MFLASHKV_TARGET_URMA
     if(cmd==MFLASHKV_URMA_PREPARE)return urma_prepare_ioctl(arg);
     if(cmd==MFLASHKV_PREPARE || cmd==MFLASHKV_CONNECT)return -EOPNOTSUPP;
+#elif defined(MFLASHKV_TARGET_LOCAL)
+    if(cmd==MFLASHKV_LOCAL_MAP)return local_map_ioctl(f,arg);
+    if(cmd==MFLASHKV_LOCAL_QUEUE)return local_queue_ioctl(f,arg);
+    if(cmd==MFLASHKV_PREPARE || cmd==MFLASHKV_CONNECT || cmd==MFLASHKV_SET_HBM)return -EOPNOTSUPP;
 #endif
     if(cmd==MFLASHKV_SET_HBM) {
         struct mflashkv_hbm_request request;
@@ -523,6 +539,16 @@ static int target_release(struct inode *inode,struct file *file)
     unsigned int i,j;
     int ret=0;
     mutex_lock(&target_lock);
+#ifdef MFLASHKV_TARGET_LOCAL
+    /* The owner's doorbell mappings and pinned buffers end with its file. */
+    for(i=0;i<nbdfs;i++)if(local_owner[i]==file) {
+        ret=target_stop(i);
+        if(ret) {
+            local_owner[i]=NULL;
+            pr_err("mflashkv_target: local owner closed, stop failed %d; mappings retained\n",ret);
+        }
+    }
+#endif
     for(i=0;i<nbdfs;i++)for(j=0;j<queue_count;j++)
         if(targets[i][j].hbm_owner==file) {
             ret=target_stop(i);
@@ -542,9 +568,20 @@ static int target_open(struct inode *inode,struct file *file)
     /* misc_open holds misc_mtx. Device operations take target_lock in ioctl. */
     enum target_lifecycle state=READ_ONCE(lifecycle);
     if(state==INITIALIZING)return -EAGAIN;
+#ifdef MFLASHKV_TARGET_LOCAL
+    WRITE_ONCE(local_mapping,file->f_mapping);
+#endif
     return state==DEAD?-ENODEV:0;
 }
-static const struct file_operations target_fops={.owner=THIS_MODULE,.open=target_open,.release=target_release,.unlocked_ioctl=target_ioctl,.llseek=no_llseek};
+/* Linux 6.12 removed no_llseek; a missing llseek now has the same meaning. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,12,0)
+#define no_llseek NULL
+#endif
+static const struct file_operations target_fops={.owner=THIS_MODULE,.open=target_open,.release=target_release,.unlocked_ioctl=target_ioctl,.llseek=no_llseek,
+#ifdef MFLASHKV_TARGET_LOCAL
+    .mmap=target_mmap,
+#endif
+};
 static struct miscdevice target_misc={.minor=MISC_DYNAMIC_MINOR,.name="mflashkv_target",.fops=&target_fops,.mode=0600};
 static int __init target_init(void)
 {
@@ -556,6 +593,11 @@ static int __init target_init(void)
         union ubcore_eid eid;
         if(!urma_eid || !in6_pton(urma_eid,-1,eid.raw,-1,NULL))return -EINVAL;
     }
+#elif defined(MFLASHKV_TARGET_LOCAL)
+    /* Queues and payload come from the initiator's DMA-BUFs, never from DRAM. */
+    if(hca || nssd_hcas || gid_index>=0)return -EINVAL;
+    if(queue_count>255)return -EINVAL;
+    hbm=true;hca="none";
 #else
     if(gid_index<0 || gid_index>255)return -EINVAL;
 #endif

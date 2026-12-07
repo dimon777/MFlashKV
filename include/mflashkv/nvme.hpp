@@ -41,6 +41,9 @@ inline constexpr uint16_t kForceUnitAccess = 1u << 14;
 // accelerator paths allocate from [0, 65534] and use the same wrap arithmetic.
 #if defined(__CUDACC__)
 #define MFLASH_NVME_FN __host__ __device__
+#elif defined(__HIP__)
+// Spelled as attributes so this header does not depend on the HIP runtime's macros.
+#define MFLASH_NVME_FN __attribute__((host)) __attribute__((device))
 #elif defined(__CCE_AICORE__)
 #define MFLASH_NVME_FN __aicore__
 #else

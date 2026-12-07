@@ -1,6 +1,6 @@
 # IoLink and IoBatch API
 
-Use `mflashkv` for shared descriptors and `mflashkv::cuda` or `mflashkv::ascend` for the host API. Each request transfers one 4 KiB block. Host calls that return `int` report zero on success or a negative errno on failure.
+Use `mflashkv` for shared descriptors and `mflashkv::cuda`, `mflashkv::cuda_local`, `mflashkv::ascend` or `mflashkv::hip` for the host API. The table compares the two NIC-based backends; the [same-host backends](#same-host-cuda-and-amd-hip) have their own section. Each request transfers one 4 KiB block. Host calls that return `int` report zero on success or a negative errno on failure.
 
 | | CUDA | Ascend |
 |---|---|---|
@@ -96,3 +96,45 @@ Use one ordered ACL stream for the pair. One AIV worker drives each link. Finish
 Retire stream and graph users before calling `ascend::close_link`. After a successful close, release the symmetric allocations and runtime. Each new link starts from the initial NVMe queue state. Stop and reinitialize the target and export a fresh endpoint before reconnecting to a previously used queue.
 
 If `close_link` returns `-EIO`, retain the allocations and retry the remaining CPU URMA cleanup. If open or close returns `ascend::kProcessExitRequired` (`-EOWNERDEAD`), keep the symmetric HBM and target registrations alive until the owning process exits. For other setup failures that leave `link.connection` populated, call `close_link` to finish cleanup. [Ascend example](README.md#ascend)
+
+## Same host: CUDA and AMD HIP
+
+The two same-host backends have the same calls and rules. This section writes `hip::`; substitute `cuda_local::` for CUDA.
+
+| | CUDA | AMD HIP |
+|---|---|---|
+| Public header | [cuda_local.hpp](include/mflashkv/cuda_local.hpp) | [hip.hpp](include/mflashkv/hip.hpp) |
+| Link and stream | `mflashkv::cuda_local::IoLink` and `cudaStream_t` | `mflashkv::hip::IoLink` and `hipStream_t` |
+| Payload memory | `cudaMalloc` ranges, or `allocate_host_buffer` | `hipMalloc` ranges |
+| Default doorbell path | `Direct` | `Relay` |
+| Examples | [Read](examples/cuda-local/read.cc), [write](examples/cuda-local/write.cc), [setup](examples/cuda-local/common.hpp) | [Read](examples/hip/read.cc), [write](examples/hip/write.cc), [setup](examples/hip/common.hpp) |
+
+### Connection and memory
+
+1. Load the target with `TRANSPORT=local` on the host that holds the GPU and the SSD. Call `hip::create_context` with the GPU ordinal and the SSD's controller index. The process needs `CAP_SYS_RAWIO`.
+2. Call `hip::open_link` with a QID. The library allocates the queue memory, creates the NVMe queue pair and returns the device handle for `IoBatch::link`. There is no endpoint exchange. A zero `block_count` selects the rest of the namespace starting at `first_block`.
+3. Call `hip::register_buffer` for each page-aligned range of GPU memory that holds payload. Set each request's address and `lkey` from the registration that covers its page. The SSD reads and writes these pages directly, so a read needs no copy after completion. Descriptors, counts and results may use any device memory.
+
+A context accepts 64 registrations and links in total, because the SSD's mapping of each one lasts until the context closes.
+
+On CUDA, `register_buffer` needs a GPU and driver that export DMA-BUFs and returns `-ENOTSUP` otherwise. `cuda_local::allocate_host_buffer` is the alternative: it returns pinned host pages that the SSD and the GPU both address. Use `view.address` in requests and `host` to reach the same bytes from the CPU.
+
+### Execution and completion
+
+```cpp
+int read_hip(const mflashkv::IoBatch* batches, uint32_t n, hipStream_t stream) {
+    int rc = mflashkv::hip::submit_batches(batches, n, stream, mflashkv::Operation::Read);
+    if (rc) return rc;
+    return mflashkv::hip::finish_batches(batches, n, stream);
+}
+```
+
+Enqueue the pair in stream order. One thread block drives each link: every thread builds commands and thread 0 polls the completion queue. A request is rejected, and its wave left unissued, when its block is outside the link's range or its page is outside the registration its `lkey` names.
+
+Neither backend uses a device clock. `ContextOptions::max_polls` bounds the stale completion polls of each wave; exceeding it faults the link and marks the pending requests `TransportError`.
+
+`ContextOptions::doorbell` and `ContextOptions::queue_memory` select how doorbell values reach the SSD and where the queues live. Queues default to GPU memory. With `DoorbellPath::Direct` the GPU writes the SSD's registers and no host thread exists. With `DoorbellPath::Relay`, `relay_idle_us` sets how long the forwarding thread sleeps between scans once doorbells stop arriving; zero keeps a core spinning for the lowest latency.
+
+### Cleanup
+
+Wait for device work, then call `hip::close_context` before freeing payload memory. It stops the SSD controller and releases every link and registration. The kernel keeps its own reference to mapped GPU memory until the controller has stopped. Reload the target module before creating another context on that SSD.
