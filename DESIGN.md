@@ -52,6 +52,8 @@ Several open models are trained with learned sparse attention, and llama.cpp imp
 
 Figures come from the models' published configurations, with K and V stored in 16-bit floats.
 
+Each model selects and lays out its blocks differently, so each needs its own hook in llama.cpp. [Model notes](MODELS.md) records those differences, the state of each hook and the plan for MiniMax-M3.
+
 **The KV block cache** in [kvcache.hpp](include/mflashkv/kvcache.hpp) is the model-agnostic part: a fixed pool of blocks with exact LRU eviction in front of a store that holds every block. A block is opaque bytes under a 64-bit ID. Blocks never change once written, so a new block is written through to the store and an evicted one is simply dropped. The store is host memory, a file, or a stripe of same-host SSDs. The file store reads and writes the blocks of one call from 16 threads, so the SSD sees a queue instead of one request at a time. The SSD store in [cuda_local_kvstore.hpp](include/mflashkv/cuda_local_kvstore.hpp) places the cache's slots in pinned host pages that every drive of the stripe can address, and turns the misses of one call into one GPU batch: the GPU issues the NVMe commands and the SSDs write the blocks straight into the slots.
 
 **The llama.cpp adapter** is a patch to llama.cpp, kept in a fork outside this repository. For Qwen4 it writes each block to the cache when its last token arrives. Attention then reads the selected blocks from the cache, for prompt batches and for single tokens alike: the adapter reads each block that any token of the batch selected once, and gives every token the list of rows it selected. With `LLAMA_KV_PAGER_WINDOW` set, llama.cpp's own K/V tensor keeps only the newest tokens, which no block holds yet, and its size no longer depends on the context.
@@ -63,7 +65,7 @@ Figures come from the models' published configurations, with K and V stored in 1
 | Still sized by the context | llama.cpp's indexer cache, 512 bytes per token and sparse layer: 5,120 MiB at 1M tokens. The paper's index is 18 bytes |
 | Rewinding | With a window, a sequence can be cut back by at most half the window, or removed whole. Saving and restoring a session is refused |
 | Store | Host memory, a file, or GPU-driven SSDs. On one SSD, all 4.1 million rows paged at decode matched the K/V tensor. Blocks land in host memory, not GPU memory, so each still crosses to the GPU once when attention uses it |
-| MiniMax-M3 | Not started. Its decode path already gathers selected blocks, so the same hook applies |
+| MiniMax-M3 | Not started. Its decode path already gathers selected blocks. Prompt batches and its three dense layers need more work: [plan](MODELS.md#minimax-m3) |
 
 **Usage.** Build llama.cpp with `-DLLAMA_MFLASHKV_DIR=<this repository>`, then select the store with environment variables when running. Flash attention (`-fa on`), one sequence (`-np 1`) and the default 16-bit K/V cache are required; without them llama.cpp runs unpaged, and ignores the window with a warning.
 

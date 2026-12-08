@@ -1,0 +1,92 @@
+# Model notes
+
+What each sparse-attention model needs from the K/V pager, and how far its llama.cpp hook has come. [DESIGN.md](DESIGN.md#open-weight-models-and-llamacpp) describes the pager and the block cache. This file records the differences between models.
+
+The pager, the block cache and the stores are shared by all models. Each model needs a hook in its own graph file in the llama.cpp fork, because each selects and lays out its blocks differently.
+
+| | Qwen4-35B-A3B | MiniMax-M3 |
+|---|---|---|
+| Hook | Done, verified on an SSD | Not started |
+| Graph file in the fork | `src/models/qwen4exp.cpp` | `src/models/minimax-m3.cpp` |
+| Layers | 40, of which 10 sparse | 60, of which 57 sparse |
+| Other layers | Linear attention, no K/V history | 3 leading layers with dense attention over the whole context |
+| Block | 4 tokens | 128 tokens |
+| Who selects | One selection per layer, shared by all heads | Each of 4 head groups selects its own blocks |
+| Selected per token | 512 blocks and the unfinished tail | 16 blocks per group, the newest block always among them |
+| Block in the store | 8 KiB: K and V of 4 tokens, all heads | 64 KiB: K and V of 128 tokens, one head group |
+| Blocks are defined over | Cache cells | Token positions, mapped to cells per batch |
+| Read per generated token, no hits | 5,120 blocks, 40 MiB | 3,420 blocks, 214 MiB |
+| K/V per token | 20 KiB | 120 KiB, of which 6 KiB in the dense layers |
+| K/V at a 1M-token context | 20 GiB | 120 GiB |
+| Selection index per token | 512 bytes per sparse layer, 5 KiB | 256 bytes per sparse layer, 14 KiB |
+| Stays sized by the context with a window | Selection index: 5 GiB at 1M | Selection index and the dense layers' K/V: about 20 GiB at 1M |
+
+Qwen4 figures are measured. MiniMax-M3 figures are computed from the metadata of the published GGUF files and from the shapes in the fork's graph code: 6,144-wide embedding, 64 heads in 4 key/value groups, 128-wide keys, block size 128, top-k 16, 1 local block. They assume 16-bit K, V and index keys.
+
+## What every model needs
+
+- **One sequence, flash attention, 16-bit K/V.** The pager stores rows as 16-bit floats and reads one stream. Without these llama.cpp runs unpaged.
+- **Unrotated K/V rows.** llama.cpp can rotate K and V before caching them. The Qwen4 hook pages a layer only when it is not rotated.
+- **Blocks that never change.** A block is written once, when its last token arrives. The cache drops evicted blocks without writing them back.
+- **A window at least one batch plus the unfinished rows.** The K/V tensor keeps the newest tokens, which no block holds yet. llama.cpp raises a smaller window.
+- **Verification on the synthetic model.** `test-llama-archs -a '^<arch>$'` must give the same logits with and without the pager, with and without a window, on CPU and CUDA. On the real model, `LLAMA_KV_PAGER_VERIFY=1` compares every row paged at decode with the K/V tensor.
+
+## Qwen4-35B-A3B
+
+The hook is in place and has run on a GPU-driven SSD. [Measurements](DESIGN.md#open-weight-models-and-llamacpp)
+
+- **Selection is over pooled blocks.** The model pools every 4 tokens into one index key and picks 512 pooled blocks per layer. The picked blocks' cells come from the same table the stock code uses.
+- **The tail is short.** Up to 3 tokens are not in a block yet. Their rows are read from the K/V tensor and appended to the picked rows.
+- **Every attention layer is paged or keeps no history.** That is why the window can cover the whole K/V cache. llama.cpp refuses the window otherwise.
+- **Prompt batches are paged like single tokens.** Each block picked by any token of the batch is read once, and every token gets the list of rows it picked.
+- **Output is not reproducible run to run** on this model even at temperature 0, with or without the pager. Compare runs by the verification and the counters, not by the text.
+
+## MiniMax-M3
+
+The model runs in the fork unpaged. The hook below is a plan and none of it is written.
+
+**What differs from Qwen4**
+
+- **Per-group selection.** Each of the 4 key/value head groups scores the blocks with its own index head and picks its own 16. The 16 query heads of a group share that pick.
+- **The newest block is forced.** The block that holds the current token always ranks first. It is unfinished for 127 tokens out of 128, so its rows can only come from the K/V tensor.
+- **Blocks follow positions.** Selection runs over token positions. llama.cpp translates positions to cache cells through maps it fills for every batch.
+- **Prompt batches use a mask, not a gather.** The stock graph gathers picked rows only when it decodes single tokens. For a prompt batch it masks the whole K/V tensor, which a window does not hold.
+- **Three layers attend densely.** They have no index and read every token's K and V.
+
+**Hook design**
+
+1. **One store namespace per layer and head group.** A block is the K and V rows of one group for 128 consecutive positions: 64 KiB, as in the table of DESIGN.md. The pager sees 57 × 4 = 228 paged layers. Groups that pick different blocks then read only what they picked. The pager's interface already allows this geometry.
+2. **Write.** When a batch completes a position block, store it for each of the 4 groups, after the batch's rows have reached the K/V tensor. A batch completes at most its token count divided by 128, plus one.
+3. **Read at decode.** Replace the stock gather from the K/V tensor with a read through the pager for the 15 picks that are finished blocks. The stock code already computes the picked positions and their cells.
+4. **The forced block comes from the K/V tensor.** Pass its rows to the pager as the tail, 128 rows per token, masked so that a token sees only positions up to its own.
+5. **Read for prompt batches.** Build the same per-token row lists as at decode and attend through them, as the Qwen4 hook does, in place of the mask over the whole tensor. Every pick except the forced block is a finished block that lies entirely before the token, so it needs no per-row mask.
+6. **Attention.** One attention call per head group, each with its own row lists, or one call with the groups folded into the batch dimension as the stock decode path does.
+7. **Window.** The smallest window is one batch plus one block of 128 tokens.
+
+**Work outside the graph file**
+
+- **A window for some layers only.** The K/V cache keeps its window for all layers or none. The three dense layers need every token's rows, so the cache has to keep full rows for them and a window for the rest. Until then a window cannot be used with this model. Their K/V is 6 GiB at a 1M-token context.
+- **Selection temporaries during a prompt.** The stock graph scores every position for every token of a batch. Its score and visibility tensors grow with context × batch size: several GiB per layer at a 1M-token context and a batch of 512. A small batch size works around this. A selection that scores blocks instead of positions would remove it, and is separate work.
+- **The selection index** is 14 KiB per token, 14 GiB at 1M tokens, and is not paged.
+
+**Expected cost on an SSD**
+
+A generated token reads up to 214 MiB when nothing hits the cache, five times what Qwen4 reads. At the 1.1 GiB/s measured on one PCIe 4.0 x1 drive that is 0.2 s per token before any model computation. Consecutive tokens select many of the same blocks, so the hit rate decides the real figure, and a cache of 64 KiB blocks needs eight times the memory per slot. Several striped drives on wider links are the direct remedy.
+
+**Order of work**
+
+1. Decode through the pager without a window, checked with `LLAMA_KV_PAGER_VERIFY=1` and the synthetic model.
+2. Prompt batches through the pager, checked on the synthetic model.
+3. The per-layer window in the K/V cache, then the window with this model.
+4. Measurements on the real model. The smallest published quantization is 120 GiB, of which 9 GiB are not expert weights.
+
+## Adding a model
+
+Record for each new model, in the table above and a section of its own:
+
+- how many layers are sparse, and what the others need from the K/V cache
+- the block size, who selects, and how many blocks a token reads
+- what a block holds in the store, and its size
+- whether blocks follow cells or positions
+- which rows are not in a block yet, and where they come from
+- what remains sized by the context when a window is set
