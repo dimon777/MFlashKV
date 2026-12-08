@@ -6,7 +6,7 @@ The pager, the block cache and the stores are shared by all models. Each model n
 
 | | Qwen4-35B-A3B | MiniMax-M3 |
 |---|---|---|
-| Hook | Done, verified on an SSD | Single tokens are paged. Prompt batches and the window are not |
+| Hook | Done, verified on an SSD | Prompt batches and single tokens are paged, on the synthetic model. The window is not done |
 | Graph file in the fork | `src/models/qwen4exp.cpp` | `src/models/minimax-m3.cpp` |
 | Layers | 40, of which 10 sparse | 60, of which 57 sparse |
 | Other layers | Linear attention, no K/V history | 3 leading layers with dense attention over the whole context |
@@ -29,7 +29,7 @@ Qwen4 figures are measured. MiniMax-M3 figures are computed from the metadata of
 - **Unrotated K/V rows.** llama.cpp can rotate K and V before caching them. The Qwen4 hook pages a layer only when it is not rotated.
 - **Blocks that never change.** A block is written once, when its last token arrives. The cache drops evicted blocks without writing them back.
 - **A window at least one batch plus the unfinished rows.** The K/V tensor keeps the newest tokens, which no block holds yet. llama.cpp raises a smaller window.
-- **Verification on the synthetic model.** `test-llama-archs -a '^<arch>$'` must give the same logits with and without the pager, with and without a window, on CPU and CUDA. That test decodes batches only. [tests/llama_decode_check.cpp](tests/llama_decode_check.cpp) covers single tokens, a restored session and a cut sequence. On the real model, `LLAMA_KV_PAGER_VERIFY=1` compares every row paged at decode with the K/V tensor.
+- **Verification on the synthetic model.** `test-llama-archs -a '^<arch>$'` must give the same logits with and without the pager, with and without a window, on CPU and CUDA. That test decodes batches only, and its models select every block. [tests/llama_decode_check.cpp](tests/llama_decode_check.cpp) covers batches and single tokens around a restored session and cut sequences, and [tests/gguf_set_u32.py](tests/gguf_set_u32.py) lowers a synthetic model's top-k so that the selection matters. On the real model, `LLAMA_KV_PAGER_VERIFY=1` compares every row paged at decode with the K/V tensor.
 
 ## Qwen4-35B-A3B
 
@@ -43,9 +43,18 @@ The hook is in place and has run on a GPU-driven SSD. [Measurements](DESIGN.md#o
 
 ## MiniMax-M3
 
-Single tokens attend through the pager, steps 1 to 4 and 6 of the design below. Prompt batches still attend over the K/V tensor, so no window can be set and no memory is saved yet. The rest of this section is the plan.
+Prompt batches and single tokens attend through the pager, steps 1 to 6 of the design below. No window can be set yet, so no memory is saved: the three dense layers need the per-layer window described under "Work outside the graph file".
 
-**State.** Checked on llama.cpp's synthetic MiniMax-M3 model only, with a block of 4 tokens and every block selected. Paged logits match unpaged ones on CPU (difference in the last bits) and on CUDA, and all 28,168 rows read through a cache smaller than the history matched the K/V tensor. The real model has not been run.
+**State.** Checked on llama.cpp's synthetic MiniMax-M3 model only: 2 layers of which 1 is sparse, 2 head groups, a block of 4 tokens. The real model has not been run.
+
+| Check, CPU and CUDA | Result |
+|---|---|
+| `test-llama-archs`, unpaged, paged, and paged with a 24-block cache | Pass |
+| Decode check, every block selected: paged against unpaged logits | Normalized squared error 1.1e-7 on CPU, 1.2e-7 on CUDA |
+| Decode check, top-k lowered to 3: paged against unpaged logits | 1.1e-7 on CPU, 1.3e-7 on CUDA |
+| Rows read through a 24-block cache against the K/V tensor | All 40,264 match, and all 3,564 with top-k 3 |
+
+The error of 1e-7 is rounding. Unpaged batches differ from unpaged single tokens by 3e-7 on the same input, and single tokens match between paged and unpaged to 1e-13, both on CPU. Two deliberate faults, a token that sees one later row of its own block and a block that is never read, gave 2e-4 and 7e-4. Lowering the top-k to 3 changes the unpaged logits by 1.6e-2, so that run does exercise the selection.
 
 **What differs from Qwen4**
 
@@ -61,16 +70,17 @@ Single tokens attend through the pager, steps 1 to 4 and 6 of the design below. 
 2. **Write.** When a batch completes a position block, store it for each of the 4 groups, after the batch's rows have reached the K/V tensor. A batch completes at most its token count divided by 128, plus one.
 3. **Read at decode.** Replace the stock gather from the K/V tensor with a read through the pager for the 15 picks that are finished blocks. The stock code already computes the picked positions and their cells.
 4. **The forced block comes from the K/V tensor.** Pass its rows to the pager as the tail, 128 rows per token, masked so that a token sees only positions up to its own.
-5. **Read for prompt batches.** Build the same per-token row lists as at decode and attend through them, as the Qwen4 hook does, in place of the mask over the whole tensor. Every pick except the forced block is a finished block that lies entirely before the token, so it needs no per-row mask.
+5. **Read for prompt batches.** Build the same per-token row lists as at decode and attend through them, as the Qwen4 hook does, in place of the mask over the whole tensor. Every pick except the forced block is a finished block that lies entirely before the token, so it needs no per-row mask. A block that the batch itself completes is stored and read back in the same graph. The tokens of a batch share one copy of the rows of the blocks the batch writes to, and each token gets the rows of its own block up to its own position. The pager's row list takes an index into shared tail rows for this.
 6. **Attention.** One attention call per head group, each with its own row list.
 7. **Window.** The smallest window is one batch plus one block of 128 tokens.
 
-**Stored blocks are tracked.** The cache remembers which position blocks the pager holds. A sequence that is cut forgets the blocks from the cut onward, and a restored session, a cleared cache or a shifted sequence forgets all of them. A token then attends over the K/V tensor as the stock code does, while each graph stores a few of the missing blocks, and returns to the pager once none is missing. A window removes this fallback, since the K/V tensor no longer has the rows.
+**Stored blocks are tracked.** The cache remembers which position blocks the pager holds. A sequence that is cut forgets the blocks from the cut onward, and a restored session, a cleared cache or a shifted sequence forgets all of them. A token or a batch then attends over the K/V tensor as the stock code does, while each graph stores a few of the missing blocks, and returns to the pager once none is missing. A block with a hole, left by removing tokens from the middle of a sequence, is never stored and keeps later graphs on the K/V tensor. A window removes this fallback, since the K/V tensor no longer has the rows.
 
 **Work outside the graph file**
 
 - **A window for some layers only.** The K/V cache keeps its window for all layers or none. The three dense layers need every token's rows, so the cache has to keep full rows for them and a window for the rest. Until then a window cannot be used with this model. Their K/V is 6 GiB at a 1M-token context.
 - **Selection temporaries during a prompt.** The stock graph scores every position for every token of a batch. Its score and visibility tensors grow with context × batch size: several GiB per layer at a 1M-token context and a batch of 512. A small batch size works around this. A selection that scores blocks instead of positions would remove it, and is separate work.
+- **Blocks read by one batch.** The read for a batch reserves room for 16 blocks per token and head group, up to every block of the context: 512 MiB per group at a batch of 512. A small batch size bounds this too. `LLAMA_KV_PAGER_VERIFY=1` also copies every picked row of the batch from the K/V tensor.
 - **The selection index** is 14 KiB per token, 14 GiB at 1M tokens, and is not paged.
 
 **Expected cost on an SSD**
@@ -80,7 +90,7 @@ A generated token reads up to 214 MiB when nothing hits the cache, five times wh
 **Order of work**
 
 1. Done: decode through the pager without a window, checked with `LLAMA_KV_PAGER_VERIFY=1` on the synthetic model.
-2. Prompt batches through the pager, checked on the synthetic model.
+2. Done: prompt batches through the pager, checked on the synthetic model.
 3. The per-layer window in the K/V cache, then the window with this model.
 4. Measurements on the real model. The smallest published quantization is 120 GiB, of which 9 GiB are not expert weights.
 
