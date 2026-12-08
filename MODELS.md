@@ -6,7 +6,7 @@ The pager, the block cache and the stores are shared by all models. Each model n
 
 | | Qwen4-35B-A3B | MiniMax-M3 |
 |---|---|---|
-| Hook | Done, verified on an SSD | Not started |
+| Hook | Done, verified on an SSD | Single tokens are paged. Prompt batches and the window are not |
 | Graph file in the fork | `src/models/qwen4exp.cpp` | `src/models/minimax-m3.cpp` |
 | Layers | 40, of which 10 sparse | 60, of which 57 sparse |
 | Other layers | Linear attention, no K/V history | 3 leading layers with dense attention over the whole context |
@@ -29,7 +29,7 @@ Qwen4 figures are measured. MiniMax-M3 figures are computed from the metadata of
 - **Unrotated K/V rows.** llama.cpp can rotate K and V before caching them. The Qwen4 hook pages a layer only when it is not rotated.
 - **Blocks that never change.** A block is written once, when its last token arrives. The cache drops evicted blocks without writing them back.
 - **A window at least one batch plus the unfinished rows.** The K/V tensor keeps the newest tokens, which no block holds yet. llama.cpp raises a smaller window.
-- **Verification on the synthetic model.** `test-llama-archs -a '^<arch>$'` must give the same logits with and without the pager, with and without a window, on CPU and CUDA. On the real model, `LLAMA_KV_PAGER_VERIFY=1` compares every row paged at decode with the K/V tensor.
+- **Verification on the synthetic model.** `test-llama-archs -a '^<arch>$'` must give the same logits with and without the pager, with and without a window, on CPU and CUDA. That test decodes batches only. [tests/llama_decode_check.cpp](tests/llama_decode_check.cpp) covers single tokens, a restored session and a cut sequence. On the real model, `LLAMA_KV_PAGER_VERIFY=1` compares every row paged at decode with the K/V tensor.
 
 ## Qwen4-35B-A3B
 
@@ -43,7 +43,9 @@ The hook is in place and has run on a GPU-driven SSD. [Measurements](DESIGN.md#o
 
 ## MiniMax-M3
 
-The model runs in the fork unpaged. The hook below is a plan and none of it is written.
+Single tokens attend through the pager, steps 1 to 4 and 6 of the design below. Prompt batches still attend over the K/V tensor, so no window can be set and no memory is saved yet. The rest of this section is the plan.
+
+**State.** Checked on llama.cpp's synthetic MiniMax-M3 model only, with a block of 4 tokens and every block selected. Paged logits match unpaged ones on CPU (difference in the last bits) and on CUDA, and all 28,168 rows read through a cache smaller than the history matched the K/V tensor. The real model has not been run.
 
 **What differs from Qwen4**
 
@@ -60,8 +62,10 @@ The model runs in the fork unpaged. The hook below is a plan and none of it is w
 3. **Read at decode.** Replace the stock gather from the K/V tensor with a read through the pager for the 15 picks that are finished blocks. The stock code already computes the picked positions and their cells.
 4. **The forced block comes from the K/V tensor.** Pass its rows to the pager as the tail, 128 rows per token, masked so that a token sees only positions up to its own.
 5. **Read for prompt batches.** Build the same per-token row lists as at decode and attend through them, as the Qwen4 hook does, in place of the mask over the whole tensor. Every pick except the forced block is a finished block that lies entirely before the token, so it needs no per-row mask.
-6. **Attention.** One attention call per head group, each with its own row lists, or one call with the groups folded into the batch dimension as the stock decode path does.
+6. **Attention.** One attention call per head group, each with its own row list.
 7. **Window.** The smallest window is one batch plus one block of 128 tokens.
+
+**Stored blocks are tracked.** The cache remembers which position blocks the pager holds. A sequence that is cut forgets the blocks from the cut onward, and a restored session, a cleared cache or a shifted sequence forgets all of them. A token then attends over the K/V tensor as the stock code does, while each graph stores a few of the missing blocks, and returns to the pager once none is missing. A window removes this fallback, since the K/V tensor no longer has the rows.
 
 **Work outside the graph file**
 
@@ -75,7 +79,7 @@ A generated token reads up to 214 MiB when nothing hits the cache, five times wh
 
 **Order of work**
 
-1. Decode through the pager without a window, checked with `LLAMA_KV_PAGER_VERIFY=1` and the synthetic model.
+1. Done: decode through the pager without a window, checked with `LLAMA_KV_PAGER_VERIFY=1` on the synthetic model.
 2. Prompt batches through the pager, checked on the synthetic model.
 3. The per-layer window in the K/V cache, then the window with this model.
 4. Measurements on the real model. The smallest published quantization is 120 GiB, of which 9 GiB are not expert weights.
