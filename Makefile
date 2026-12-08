@@ -9,7 +9,7 @@ help:
 	@echo "make target TRANSPORT=verbs    Build the SSD target for CUDA"
 	@echo "make target TRANSPORT=urma     Build the SSD target for Ascend"
 	@echo "make target TRANSPORT=local    Build the SSD target for a GPU on the same host"
-	@echo "make test                      Run the same-host protocol against a simulated SSD"
+	@echo "make test                      Run the same-host protocol and the KV block cache tests"
 	@echo "make target-hbm                Build the CUDA HBM target and owner"
 
 cuda cuda-local hip ascend:
@@ -29,5 +29,7 @@ test:
 	mkdir -p build/test
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Iinclude tests/local_protocol_test.cc -pthread -o build/test/local_protocol_test
 	build/test/local_protocol_test
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Iinclude tests/kvcache_test.cc -pthread -o build/test/kvcache_test
+	build/test/kvcache_test
 clean:
 	rm -rf build

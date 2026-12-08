@@ -41,6 +41,74 @@ The paper describes four parts: the lookahead indexer, the index compression, th
 
 To extend context with it, a model must select KV in page-sized blocks and announce its selection ahead of use, as the paper's model does. On its own the transport is a general GPU-initiated 4 KiB block store.
 
+### Open-weight models and llama.cpp
+
+Several open models are trained with learned sparse attention, and llama.cpp implements it for them. None has a lookahead indexer: each selects its blocks at the layer that reads them, so a read cannot overlap the previous layer and the layer waits for its misses.
+
+| Model | Sparse layers | Block | Selected per step | K and V per block |
+|---|---|---|---|---|
+| Qwen4-35B-A3B | 10 of 40; the rest use linear attention, which keeps no history | 4 tokens | 512 blocks and the unfinished tail | 8 KiB, two SSD pages |
+| MiniMax-M3 | 57 of 60 | 128 tokens | 16 blocks for each of 4 head groups, and the local block | 64 KiB per group |
+
+Figures come from the models' published configurations, with K and V stored in 16-bit floats.
+
+**The KV block cache** in [kvcache.hpp](include/mflashkv/kvcache.hpp) is the model-agnostic part: a fixed pool of blocks with exact LRU eviction in front of a store that holds every block. A block is opaque bytes under a 64-bit ID. Blocks never change once written, so a new block is written through to the store and an evicted one is simply dropped. The store is host memory or a file today; the striped SSDs are the intended one. The file store reads and writes the blocks of one call from 16 threads, so the SSD sees a queue instead of one request at a time.
+
+**The llama.cpp adapter** is a patch to llama.cpp, kept in a fork outside this repository. For Qwen4 it writes each block to the cache when its last token arrives. Attention then reads the selected blocks from the cache, for prompt batches and for single tokens alike: the adapter reads each block that any token of the batch selected once, and gives every token the list of rows it selected. With `LLAMA_KV_PAGER_WINDOW` set, llama.cpp's own K/V tensor keeps only the newest tokens, which no block holds yet, and its size no longer depends on the context.
+
+| | State |
+|---|---|
+| Prefill and decode, one sequence, 16-bit K/V cache, flash attention on | Paged. On llama.cpp's synthetic Qwen4 model the logits match on CPU and CUDA, with and without a window. On Qwen4-35B-A3B all 4.1 million rows paged at decode matched the K/V tensor |
+| Memory saved | With a window of 4,096 tokens the K/V tensor of a 1M-token context is 80 MiB instead of 20,480 MiB |
+| Still sized by the context | llama.cpp's indexer cache, 512 bytes per token and sparse layer: 5,120 MiB at 1M tokens. The paper's index is 18 bytes |
+| Rewinding | With a window, a sequence can be cut back by at most half the window, or removed whole. Saving and restoring a session is refused |
+| Store | Host memory or a file. The GPU-driven SSD path is not connected |
+| MiniMax-M3 | Not started. Its decode path already gathers selected blocks, so the same hook applies |
+
+**Usage.** Build llama.cpp with `-DLLAMA_MFLASHKV_DIR=<this repository>`, then select the store with environment variables when running. Flash attention (`-fa on`), one sequence (`-np 1`) and the default 16-bit K/V cache are required; without them llama.cpp runs unpaged, and ignores the window with a warning.
+
+```sh
+LLAMA_KV_PAGER=file:/mnt/kv/session.bin LLAMA_KV_PAGER_DIRECT=1 \
+LLAMA_KV_PAGER_SLOTS=32768 LLAMA_KV_PAGER_WINDOW=4096 \
+    llama-cli -m Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf -fa on -np 1 -c 1048576 -f prompt.txt
+```
+
+| Variable | Meaning |
+|---|---|
+| `LLAMA_KV_PAGER` | `mem` keeps the store in host memory, `file:<path>` in a file or block device |
+| `LLAMA_KV_PAGER_SLOTS` | Blocks the cache holds. Default 16,384 |
+| `LLAMA_KV_PAGER_WINDOW` | Tokens whose K/V rows llama.cpp keeps. Unset keeps every token's rows, so no memory is saved. llama.cpp raises a value below the batch size (`-ub`) plus one block |
+| `LLAMA_KV_PAGER_DIRECT=1` | Bypass the page cache for a file |
+| `LLAMA_KV_PAGER_THREADS` | Threads that read and write the file at once. Default 16 |
+| `LLAMA_KV_PAGER_VERIFY=1` | Compare the rows paged at decode with llama.cpp's own K/V tensor and abort on a difference. Works only without a window |
+
+llama.cpp prints the hit and miss counts on exit.
+
+Runs on an RTX 4080 with the expert weights in host memory: a 37,600-token prompt, then 200 generated tokens. Each generated token reads 5,120 blocks. The window is 4,096 tokens. The file is on an NVMe RAID 1 array, opened for direct I/O. GPU memory is the peak for the whole card, of which the desktop uses about 0.6 GiB.
+
+| Store | Cache | Context | GPU memory | Prompt, tokens/s | Generation, tokens/s |
+|---|---|---|---|---|---|
+| None: stock llama.cpp | | 64K | 4.2 GiB | 1,127 | 72 |
+| None: stock llama.cpp | | 1M | Fails: 20 GiB for K/V | | |
+| Host memory | 131,072 blocks, 1 GiB | 64K | 3.0 GiB | 896 | 54 |
+| Host memory | 131,072 blocks, 1 GiB | 1M | 9.9 GiB | 900 | 54 |
+| File | 32,768 blocks, 256 MiB | 1M | 9.9 GiB | 661 | 43 |
+| File | 8,192 blocks, 64 MiB | 64K | 3.0 GiB | 637 | 34 |
+| File, one thread | 32,768 blocks, 256 MiB | 64K | 3.0 GiB | 185 | 27 |
+| File, one thread | 8,192 blocks, 64 MiB | 64K | 3.0 GiB | 162 | 8.8 |
+
+The gap between stock and the host memory rows is the cost of the hook itself, which runs on the CPU and copies the selected rows to the GPU.
+
+**Limits at a 1M-token context.** The K/V tensor no longer grows with the context, but these do, or constrain how the context is used:
+
+- **Indexer cache.** llama.cpp keeps 512 bytes per token and sparse layer for block selection: 5,120 MiB at 1M tokens, now the largest item sized by the context. It is not paged.
+- **Work buffers.** About 2.4 GiB on the GPU, and as much in host memory, at the default `-ub 512`. Part is the adapter's buffer for the blocks a prompt batch reads. It is sized for every token of the batch selecting different blocks, so a smaller `-ub` shrinks it and slows the prompt: 369 tokens per second at `-ub 128`, 242 at `-ub 64`.
+- **Rewinding.** With a window, a sequence can be cut back by at most half the window, or removed whole. llama.cpp refuses a deeper cut, and the server then processes the prompt again. Context shifting is off.
+- **Sessions.** Saving and restoring a session is refused with a window: the K/V tensor no longer holds the history, and the store is not reopened across runs.
+- **Store address range.** A block's ID is its first cache cell times the number of sparse layers, plus the layer. Blocks start every four cells, so the range is four times the data written: 80 GiB of addresses for 20 GiB of blocks at 1M tokens. A file hides that as holes; a raw SSD range has to be sized for it.
+- **Verification.** `LLAMA_KV_PAGER_VERIFY` needs the whole K/V tensor, so it cannot run with a window. The windowed path and prompt batches are checked by llama.cpp's synthetic Qwen4 test only.
+- **Store.** Host memory or a file. Reads go through the CPU and host memory, not from the SSD to the GPU.
+
 ## How the framework works
 
 ### Roles
@@ -311,4 +379,6 @@ Both same-host backends can present several SSDs as one block range. [Striping a
 | [src/local/stripe.hpp](src/local/stripe.hpp), [include/mflashkv/cuda_local_stripe.hpp](include/mflashkv/cuda_local_stripe.hpp), [include/mflashkv/hip_stripe.hpp](include/mflashkv/hip_stripe.hpp) | Several same-host SSDs as one block range, on CUDA and AMD HIP |
 | [src/hip/](src/hip/), [include/mflashkv/hip.hpp](include/mflashkv/hip.hpp) | Design 2 on AMD HIP |
 | [include/mflashkv/local_uapi.h](include/mflashkv/local_uapi.h) | Design 2 kernel interface |
+| [include/mflashkv/kvcache.hpp](include/mflashkv/kvcache.hpp) | KV block cache: an exact-LRU pool in front of a store in host memory or a file, with parallel file I/O |
 | [tests/local_protocol_test.cc](tests/local_protocol_test.cc) | Design 2 protocol and striping against simulated SSDs |
+| [tests/kvcache_test.cc](tests/kvcache_test.cc) | KV block cache against a reference LRU model |
