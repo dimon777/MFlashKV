@@ -58,7 +58,9 @@ The hook is complete on the synthetic model: prompt batches and single tokens at
 | Rows read through the pager against the K/V tensor, 256-block cache | All 1,961,892,736 match. 15.3 million of 15.3 million block reads missed the cache |
 | The same with a 32,768-block cache | All match, no misses |
 | Positions visible through the pager against the stock path, every token and group | All match |
+| Rows and visible positions with the VRAM cache, batch of 128 | All 1,988,061,824 rows and all positions match |
 | Paged against unpaged logits | Normalized squared error 6.6e-5 |
+| Paged with the VRAM cache against unpaged logits, without and with the window | 6.6e-5 |
 | Window of 2,048 rows in a context of 16,384, against unpaged without the restored session | 6.6e-5 |
 | Unpaged batches against unpaged single tokens, for scale | 1.3e-4 |
 
@@ -66,7 +68,20 @@ The logit error is below this model's own rounding between batches and single to
 
 The window shrank the K/V tensors from 1,920 MiB to 324 MiB: 228 MiB for the 57 sparse layers and 96 MiB for the 3 dense ones, which keep every row. The 456 MiB selection index did not change.
 
-Paging costs time even when every block is in the cache: 4 min 51 s against 66 s unpaged on this model, and 19 min with the row comparison. The model computes little per token, so most of that is the pager's own work: 228 reads per token on one CPU thread, each with copies between the GPU and the host. The cost of cache misses was not timed separately: the 256-block run also compared rows. This overhead is not measured per token yet and will bound generation speed on the real model.
+**Speed.** With the block cache in host memory every token copied its picked blocks to the GPU, about 250 MiB, and that made paging four times slower than the unpaged path. `LLAMA_KV_PAGER_VRAM_SLOTS` adds a cache in the GPU's memory that attention reads in place. Measured on the real-shape model on an RTX 4080, with a prompt of 8,192 tokens and then 300 single tokens, every block in a cache:
+
+| | Single token | Prompt |
+|---|---|---|
+| Unpaged | 15.2 ms | 3,526 tokens/s |
+| Paged, host cache only | 52.4 ms | 409 tokens/s |
+| Paged, 32,768 blocks (2 GiB) in VRAM | 13.0 ms | 1,392 tokens/s |
+| Paged, 4,096 blocks in VRAM, 8% of reads miss it | 12.6 ms | 1,224 tokens/s |
+
+A paged single token is no slower than an unpaged one. Each layer makes one read for its 4 head groups, and only the place of each picked block crosses between the GPU and the host. The whole decode check takes 61 s with the VRAM cache, with or without a window, against 66 to 70 s unpaged and 4 min 51 s with the host cache alone.
+
+Prompts are still 2.5 times slower than unpaged on this model. Of 5.9 s for the 8,192 tokens the pager's own work is 1.4 s: 0.9 s storing blocks and 0.5 s reading. The rest is the copy of the completed blocks' rows to the host and the attention call, which takes one query per row list. This model computes little per token, so the real model will show a smaller ratio.
+
+These figures use the memory store. A read that misses both caches goes to the SSD, and that cost is not measured for this model.
 
 **Small model.** llama.cpp's stock synthetic model: 2 layers of which 1 is sparse, 2 head groups, a block of 4 tokens.
 
@@ -87,7 +102,9 @@ The error of 1e-7 is rounding. Unpaged batches differ from unpaged single tokens
 - **Removing recent tokens from the middle stops the next decode.** With a window the cache accepts the removal and the next decode aborts with an error. Refusing the removal up front would be better and is not done yet.
 - **A large batch reserves a lot of memory.** Up to 512 MiB per head group at a batch of 512, for the blocks its tokens may pick. A smaller batch size bounds it. This worst case stays.
 - **Only synthetic models have been run.** One has the real model's layers, head groups, block size and top-k, with random weights and a narrow embedding. Speed, memory and the block choices of trained weights are unknown until the real model is measured.
-- **Paging is slow per read.** Each token makes 228 pager reads on one CPU thread. On the real-shape model a fully cached paged run took 4.4 times the unpaged time. Not optimized yet.
+- **Prompts are slower through the pager.** 2.5 times on the real-shape model, see Speed above. Single tokens are not.
+- **One read must fit the VRAM cache.** A layer's read for a batch cannot pick more distinct blocks than `LLAMA_KV_PAGER_VRAM_SLOTS` holds. llama.cpp stops with a message: raise the slots or lower the batch size. The VRAM cache holds at most 16.7 million rows, 131,000 blocks of 128 tokens or 8 GiB.
+- **The VRAM cache needs the sparse layers on one GPU.** Otherwise the hook falls back to the host cache.
 
 **What differs from Qwen4**
 
@@ -113,7 +130,7 @@ The error of 1e-7 is rounding. Unpaged batches differ from unpaged single tokens
 
 - **A window for some layers only.** Done. The K/V cache takes a filter that names the windowed layers, and the others keep a row per cell. The three dense layers' K/V stays at 6 GiB for a 1M-token context.
 - **Selection temporaries during a prompt.** The stock graph scores every position for every token of a batch. Its score and visibility tensors grow with context × batch size: several GiB per layer at a 1M-token context and a batch of 512. A small batch size works around this. A selection that scores blocks instead of positions would remove it, and is separate work.
-- **Blocks read by one batch.** The read for a batch reserves room for 16 blocks per token and head group, up to every block of the context: 512 MiB per group at a batch of 512. A small batch size bounds this too. `LLAMA_KV_PAGER_VERIFY=1` also copies every picked row of the batch from the K/V tensor.
+- **Blocks read by one batch.** The read for a batch reserves room for 16 blocks per token and head group, up to every block of the context: 512 MiB per group at a batch of 512. A small batch size bounds this too. `LLAMA_KV_PAGER_VERIFY=1` also copies every picked row of the batch from the K/V tensor. On the real-shape model a verified run with the VRAM cache stopped at a batch of 512 and passed at 128. The cause was not captured, and those copies, about 4 GiB for such a batch, are the likely one.
 - **The selection index** is 14 KiB per token, 14 GiB at 1M tokens, and is not paged.
 
 **Expected cost on an SSD**

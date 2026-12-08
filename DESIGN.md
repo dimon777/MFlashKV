@@ -79,6 +79,7 @@ LLAMA_KV_PAGER_SLOTS=32768 LLAMA_KV_PAGER_WINDOW=4096 \
 |---|---|
 | `LLAMA_KV_PAGER` | `mem` keeps the store in host memory, `file:<path>` in a file or block device |
 | `LLAMA_KV_PAGER_SLOTS` | Blocks the cache holds. Default 16,384 |
+| `LLAMA_KV_PAGER_VRAM_SLOTS` | Blocks of a second cache in the GPU's memory, in front of the first. Attention reads a block found there in place, so nothing is copied for it. Only the MiniMax-M3 hook uses it. Unset turns it off |
 | `LLAMA_KV_PAGER_WINDOW` | Tokens whose K/V rows llama.cpp keeps. Unset keeps every token's rows, so no memory is saved. llama.cpp raises a value below the batch size (`-ub`) plus one block |
 | `LLAMA_KV_PAGER_DIRECT=1` | Bypass the page cache for a file |
 | `LLAMA_KV_PAGER_THREADS` | Threads that read and write the file at once. Default 16 |
