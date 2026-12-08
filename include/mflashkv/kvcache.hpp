@@ -32,6 +32,9 @@ class Store {
     // Page-aligned memory that this store can read into and write from. The
     // cache places its slots here. The store owns it.
     virtual uint8_t* allocate(size_t bytes) = 0;
+    // The most bytes one allocate call can return. The cache splits its slots
+    // over several allocations when they need more.
+    virtual size_t max_allocation() const { return SIZE_MAX; }
     // Fill dst[i] with block ids[i]. A block that was never written is an error.
     virtual int read(const uint64_t* ids, uint8_t* const* dst, uint32_t n) = 0;
     virtual int write(const uint64_t* ids, const uint8_t* const* src, uint32_t n) = 0;
@@ -204,7 +207,15 @@ class BlockCache {
   public:
     BlockCache(Store& store, uint32_t slots, uint32_t block_bytes)
         : store_(store), slots_(slots), block_bytes_(block_bytes), ids_(slots, kEmpty), prev_(slots), next_(slots) {
-        memory_ = store.allocate(size_t(slots) * block_bytes);
+        const size_t fit = block_bytes ? store.max_allocation() / block_bytes : 0;
+        per_arena_ = uint32_t(std::min<size_t>(fit, slots));
+        for (uint32_t s = 0; per_arena_ && s < slots; s += per_arena_) {
+            arenas_.push_back(store.allocate(size_t(std::min(per_arena_, slots - s)) * block_bytes));
+            if (!arenas_.back()) {
+                arenas_.clear();
+                break;
+            }
+        }
         // Every slot starts empty, linked in one chain from hot to cold.
         for (uint32_t s = 0; s < slots; ++s) {
             prev_[s] = s ? s - 1 : kNone;
@@ -214,7 +225,7 @@ class BlockCache {
         cold_ = slots ? slots - 1 : kNone;
         map_.reserve(slots);
     }
-    bool valid() const { return memory_ && slots_; }
+    bool valid() const { return !arenas_.empty(); }
     uint32_t slots() const { return slots_; }
     uint32_t block_bytes() const { return block_bytes_; }
     const Stats& stats() const { return stats_; }
@@ -295,7 +306,7 @@ class BlockCache {
     static constexpr uint32_t kNone = UINT32_MAX;
     static constexpr uint64_t kEmpty = UINT64_MAX;
 
-    uint8_t* slot(uint32_t s) const { return memory_ + size_t(s) * block_bytes_; }
+    uint8_t* slot(uint32_t s) const { return arenas_[s / per_arena_] + size_t(s % per_arena_) * block_bytes_; }
     void unlink(uint32_t s) {
         (prev_[s] == kNone ? hot_ : next_[prev_[s]]) = next_[s];
         (next_[s] == kNone ? cold_ : prev_[next_[s]]) = prev_[s];
@@ -331,7 +342,8 @@ class BlockCache {
 
     Store& store_;
     uint32_t slots_, block_bytes_;
-    uint8_t* memory_ = nullptr;
+    uint32_t per_arena_ = 0; // slots in each allocation but the last
+    std::vector<uint8_t*> arenas_;
     std::vector<uint64_t> ids_;         // block in each slot
     std::vector<uint32_t> prev_, next_; // toward hot, toward cold
     uint32_t hot_ = kNone, cold_ = kNone;

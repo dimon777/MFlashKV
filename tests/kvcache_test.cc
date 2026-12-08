@@ -37,6 +37,7 @@ struct CountingStore final : Store {
     bool fail_reads = false;
     explicit CountingStore(Store& s) : inner(s) {}
     uint8_t* allocate(size_t bytes) override { return inner.allocate(bytes); }
+    size_t max_allocation() const override { return inner.max_allocation(); }
     int read(const uint64_t* ids, uint8_t* const* dst, uint32_t n) override {
         if (fail_reads)
             return -EIO;
@@ -47,6 +48,21 @@ struct CountingStore final : Store {
         writes += n;
         return inner.write(ids, src, n);
     }
+};
+
+// A store that hands out small allocations, as one over pinned buffers does.
+struct SmallArenas final : Store {
+    MemoryStore inner;
+    size_t limit;
+    uint32_t allocations = 0;
+    SmallArenas(uint32_t block_bytes, size_t limit) : inner(block_bytes), limit(limit) {}
+    uint8_t* allocate(size_t bytes) override {
+        ++allocations;
+        return bytes <= limit ? inner.allocate(bytes) : nullptr;
+    }
+    size_t max_allocation() const override { return limit; }
+    int read(const uint64_t* ids, uint8_t* const* dst, uint32_t n) override { return inner.read(ids, dst, n); }
+    int write(const uint64_t* ids, const uint8_t* const* src, uint32_t n) override { return inner.write(ids, src, n); }
 };
 
 void put_block(BlockCache& cache, uint64_t id, uint32_t version) {
@@ -144,6 +160,14 @@ int main(int argc, char** argv) {
     {
         MemoryStore memory(8192);
         test_lru(memory, 300, 8192, 257, 40);
+    }
+    // Slots spread over allocations of three and a half blocks at most.
+    {
+        SmallArenas small(512, 1800);
+        test_lru(small, 10, 512, 200, 7);
+        REQUIRE(small.allocations == 4);
+        SmallArenas tiny(512, 100);
+        REQUIRE(!BlockCache(tiny, 4, 512).valid());
     }
     // A file, through the page cache and around it where the filesystem allows.
     const std::string path = std::string(argc > 1 ? argv[1] : "build/test") + "/kvcache_test.bin";

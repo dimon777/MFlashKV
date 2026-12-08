@@ -12,8 +12,8 @@ override CPPFLAGS += -I$(ROOT)/include -I$(CUDA)/include
 CXXFLAGS += -std=c++17 -O2 -Wall -Wextra -fPIC -MMD -MP
 NVFLAGS := -std=c++17 -O2 -arch=$(ARCH) -ccbin $(CXX) -Xcompiler=-Wall,-Wextra,-fPIC
 LIBS := -L$(CUDA)/lib64 -Wl,-rpath,$(CUDA)/lib64 -lcudart -lcuda -lpthread
-OBJECTS := $(addprefix $(BUILD)/,host.o kernels.o stripe.o)
-EXAMPLES := $(addprefix $(BUILD)/,read write stripe_io)
+OBJECTS := $(addprefix $(BUILD)/,host.o kernels.o stripe.o kvstore.o)
+EXAMPLES := $(addprefix $(BUILD)/,read write stripe_io kvstore_check)
 
 .PHONY: all
 all: $(BUILD)/libmflashkv_cuda_local.a $(EXAMPLES)

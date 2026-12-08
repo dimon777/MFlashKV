@@ -52,7 +52,7 @@ Several open models are trained with learned sparse attention, and llama.cpp imp
 
 Figures come from the models' published configurations, with K and V stored in 16-bit floats.
 
-**The KV block cache** in [kvcache.hpp](include/mflashkv/kvcache.hpp) is the model-agnostic part: a fixed pool of blocks with exact LRU eviction in front of a store that holds every block. A block is opaque bytes under a 64-bit ID. Blocks never change once written, so a new block is written through to the store and an evicted one is simply dropped. The store is host memory or a file today; the striped SSDs are the intended one. The file store reads and writes the blocks of one call from 16 threads, so the SSD sees a queue instead of one request at a time.
+**The KV block cache** in [kvcache.hpp](include/mflashkv/kvcache.hpp) is the model-agnostic part: a fixed pool of blocks with exact LRU eviction in front of a store that holds every block. A block is opaque bytes under a 64-bit ID. Blocks never change once written, so a new block is written through to the store and an evicted one is simply dropped. The store is host memory, a file, or a stripe of same-host SSDs. The file store reads and writes the blocks of one call from 16 threads, so the SSD sees a queue instead of one request at a time. The SSD store in [cuda_local_kvstore.hpp](include/mflashkv/cuda_local_kvstore.hpp) places the cache's slots in pinned host pages that every drive of the stripe can address, and turns the misses of one call into one GPU batch: the GPU issues the NVMe commands and the SSDs write the blocks straight into the slots.
 
 **The llama.cpp adapter** is a patch to llama.cpp, kept in a fork outside this repository. For Qwen4 it writes each block to the cache when its last token arrives. Attention then reads the selected blocks from the cache, for prompt batches and for single tokens alike: the adapter reads each block that any token of the batch selected once, and gives every token the list of rows it selected. With `LLAMA_KV_PAGER_WINDOW` set, llama.cpp's own K/V tensor keeps only the newest tokens, which no block holds yet, and its size no longer depends on the context.
 
@@ -62,7 +62,7 @@ Figures come from the models' published configurations, with K and V stored in 1
 | Memory saved | With a window of 4,096 tokens the K/V tensor of a 1M-token context is 80 MiB instead of 20,480 MiB |
 | Still sized by the context | llama.cpp's indexer cache, 512 bytes per token and sparse layer: 5,120 MiB at 1M tokens. The paper's index is 18 bytes |
 | Rewinding | With a window, a sequence can be cut back by at most half the window, or removed whole. Saving and restoring a session is refused |
-| Store | Host memory or a file. The GPU-driven SSD path is not connected |
+| Store | Host memory, a file, or GPU-driven SSDs. The SSD store compiles and links but has not run on a drive yet. Blocks land in host memory, not GPU memory, so each still crosses to the GPU once when attention uses it |
 | MiniMax-M3 | Not started. Its decode path already gathers selected blocks, so the same hook applies |
 
 **Usage.** Build llama.cpp with `-DLLAMA_MFLASHKV_DIR=<this repository>`, then select the store with environment variables when running. Flash attention (`-fa on`), one sequence (`-np 1`) and the default 16-bit K/V cache are required; without them llama.cpp runs unpaged, and ignores the window with a warning.
@@ -83,6 +83,23 @@ LLAMA_KV_PAGER_SLOTS=32768 LLAMA_KV_PAGER_WINDOW=4096 \
 | `LLAMA_KV_PAGER_VERIFY=1` | Compare the rows paged at decode with llama.cpp's own K/V tensor and abort on a difference. Works only without a window |
 
 llama.cpp prints the hit and miss counts on exit.
+
+**On real SSDs.** Build the same-host library before configuring llama.cpp, which then links it and accepts `LLAMA_KV_PAGER=ssd:<n>[,<n>...]`. Each number is an SSD's index in the target module's `bdfs` list, and their order is the stripe order. The module takes the whole drive and everything on it is lost.
+
+```sh
+make cuda-local && make target TRANSPORT=local
+sudo insmod target/mflashkv_target.ko bdfs="$SSD_BDF" serials="$SSD_SERIAL" queue_count=1 queue_depth=256
+
+# The store alone: write 100,000 blocks through a 4,096-block cache, read them back at random and compare.
+sudo build/cuda-local/kvstore_check 0 100000 4096 0
+
+# Reload the module after every run that opened the SSDs.
+sudo rmmod mflashkv_target && sudo insmod target/mflashkv_target.ko ...
+sudo LLAMA_KV_PAGER=ssd:0 LLAMA_KV_PAGER_SLOTS=32768 LLAMA_KV_PAGER_WINDOW=4096 \
+    llama-cli -m Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf -ngl 99 --cpu-moe -fa on -np 1 -c 1048576 -f prompt.txt
+```
+
+Root stands in for `CAP_SYS_RAWIO`. On a GPU driver that cannot export its memory, which includes NVIDIA's proprietary kernel modules, add `MFLASHKV_QUEUE_MEMORY=host`; if the GPU cannot write the SSD's doorbell registers, add `MFLASHKV_DOORBELL=relay`. The cache's slots are pinned in pieces of 64 MiB, the kernel's default limit for one such buffer, and each piece uses one of a drive's 64 registrations.
 
 Runs on an RTX 4080 with the expert weights in host memory: a 37,600-token prompt, then 200 generated tokens. Each generated token reads 5,120 blocks. The window is 4,096 tokens. The file is on an NVMe RAID 1 array, opened for direct I/O. GPU memory is the peak for the whole card, of which the desktop uses about 0.6 GiB.
 
@@ -107,7 +124,7 @@ The gap between stock and the host memory rows is the cost of the hook itself, w
 - **Sessions.** Saving and restoring a session is refused with a window: the K/V tensor no longer holds the history, and the store is not reopened across runs.
 - **Store address range.** A block's ID is its first cache cell times the number of sparse layers, plus the layer. Blocks start every four cells, so the range is four times the data written: 80 GiB of addresses for 20 GiB of blocks at 1M tokens. A file hides that as holes; a raw SSD range has to be sized for it.
 - **Verification.** `LLAMA_KV_PAGER_VERIFY` needs the whole K/V tensor, so it cannot run with a window. The windowed path and prompt batches are checked by llama.cpp's synthetic Qwen4 test only.
-- **Store.** Host memory or a file. Reads go through the CPU and host memory, not from the SSD to the GPU.
+- **Store.** With the SSD store the GPU issues the reads, but the blocks land in pinned host memory and are copied to the GPU for attention. Reading into GPU memory needs a GPU driver that exports its memory, and an attention hook that runs on the GPU.
 
 ## How the framework works
 
@@ -381,4 +398,6 @@ Both same-host backends can present several SSDs as one block range. [Striping a
 | [include/mflashkv/local_uapi.h](include/mflashkv/local_uapi.h) | Design 2 kernel interface |
 | [include/mflashkv/kvcache.hpp](include/mflashkv/kvcache.hpp) | KV block cache: an exact-LRU pool in front of a store in host memory or a file, with parallel file I/O |
 | [tests/local_protocol_test.cc](tests/local_protocol_test.cc) | Design 2 protocol and striping against simulated SSDs |
+| [include/mflashkv/cuda_local_kvstore.hpp](include/mflashkv/cuda_local_kvstore.hpp), [src/cuda-local/kvstore.cc](src/cuda-local/kvstore.cc) | KV block cache store on a stripe of same-host SSDs, driven by the GPU |
+| [examples/cuda-local/kvstore_check.cc](examples/cuda-local/kvstore_check.cc) | Writes, reads back and times blocks through that store |
 | [tests/kvcache_test.cc](tests/kvcache_test.cc) | KV block cache against a reference LRU model |
