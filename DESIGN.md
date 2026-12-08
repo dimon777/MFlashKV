@@ -4,6 +4,21 @@ This document explains what MFlashKV is for, how the code in this repository wor
 
 Background and measurements come from the [MFlashKV paper](docs/MFlashKV-MiniMax.pdf). For the public types and call rules, see the [API guide](API_IOLINK.md). For kernel module parameters, see the [target guide](target/README.md).
 
+
+## Prerequisites
+
+### Nvidia systems
+```bash
+wget https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb
+sudo dpkg -i cuda-keyring_1.1-1_all.deb
+sudo apt update
+sudo apt install cuda-toolkit-13-0
+```
+
+### AMD systems
+```bash
+```
+
 ## What problem this solves
 
 **MFlashKV extends the context a model can keep, by storing the attention KV cache on SSDs. It does not store model weights or layers.**
