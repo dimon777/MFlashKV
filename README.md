@@ -136,7 +136,7 @@ The [read](examples/ascend/read.cc) and [write](examples/ascend/write.cc) exampl
 
 The [read](examples/cuda-local/read.cc) and [write](examples/cuda-local/write.cc) examples run on one host that holds both the GPU and the SSD. There is no NIC, no endpoint file and no `target_ctl` step: the example opens `/dev/mflashkv_target`, creates the queue and owns the controller until it exits.
 
-> **Status:** the kernel module builds against Linux 6.14, the library and examples build with `nvcc` 12.2, and the device protocol passes `make test` against a simulated SSD. The backend has not yet run on a GPU and SSD. [What to verify first](target/README.md#what-to-verify-first)
+> **Status:** verified on an RTX 4080 and one DRAM-less SSD (MAXIO MAP1602) with Linux 6.12, `nvcc` 13.0 and NVIDIA's proprietary driver 580. Reads, writes, the stripe and the KV block store returned correct data with all three fallbacks below: host payload, host queues and relayed doorbells. That driver refused GPU payload, GPU queues and doorbells written by the GPU with `Operation not supported`, so those paths have not run yet. [What to verify first](target/README.md#what-to-verify-first)
 
 1. Build the library and examples in `build/cuda-local/`. Set `CUDA` if the toolkit is not in `/usr/local/cuda`.
 
@@ -163,6 +163,14 @@ The [read](examples/cuda-local/read.cc) and [write](examples/cuda-local/write.cc
 
 4. The controller stops when the example exits. Unload and reload the module before the next run.
 
+[scripts/ssd_setup.sh](scripts/ssd_setup.sh) does the takeover in one step and [scripts/ssd_giveback.sh](scripts/ssd_giveback.sh) undoes it. The setup script takes PCI addresses or names such as `/dev/nvme1n1`. It refuses a drive that has a partition, a filesystem or RAID signature, a holder, a mount or active swap, and changes nothing in that case. The giveback script stops the controllers, unloads the module, rebinds the drives and repeats the check.
+
+```sh
+sudo scripts/ssd_setup.sh /dev/nvme1n1
+sudo MFLASHKV_PAYLOAD=host MFLASHKV_QUEUE_MEMORY=host MFLASHKV_DOORBELL=relay build/cuda-local/read 0 0 1 0 block.bin
+sudo scripts/ssd_giveback.sh
+```
+
 Three environment variables select fallback paths, one step at a time:
 
 | Variable | Effect |
@@ -175,7 +183,7 @@ Three environment variables select fallback paths, one step at a time:
 
 [stripe_io](examples/cuda-local/stripe_io.cc) reads or writes consecutive blocks of a stripe over any number of SSDs, up to the module's limit of eight. The library splits each batch on the GPU: logical block `b` is block `b / N` on SSD `b % N`, as in RAID 0 with a 4 KiB stripe unit. The order of the controllers is part of the layout, so use the same order on every run. There is no redundancy. The usable size is `N` times the smallest SSD. [Stripe API](API_IOLINK.md#striping-across-ssds)
 
-> **Status:** the stripe code builds with `nvcc` 13.0 and its block mapping passes `make test` against simulated SSDs. It has not yet run on a GPU and SSDs.
+> **Status:** the stripe code ran on an RTX 4080 with a stripe of one SSD and returned correct data. Its block mapping over several SSDs passes `make test` against simulated SSDs and has not yet run on more than one drive.
 
 Load the target with every SSD, in matching order, then pass the controller indices. `COUNT` is the number of 4 KiB blocks; a write takes a file of exactly `COUNT * 4096` bytes.
 

@@ -62,13 +62,13 @@ The initiator process drives the module through `/dev/mflashkv_target` and needs
 | `mmap` | Maps the uncached BAR page that holds the queue's two doorbells. **The page also contains adjacent queues' doorbells.** |
 | Owner exit or `target_ctl stop INDEX` | Revokes the doorbell mappings, disables the controller, then unpins every range. A revoked mapping raises `SIGBUS` on access. |
 
-A queue serves one link per module load. Unload and reload the module after the owner exits.
+A queue serves one link per module load. Unload and reload the module after the owner exits. A module that was loaded and never used keeps itself loaded: run `target_ctl stop INDEX` for each controller before `rmmod`. [scripts/ssd_giveback.sh](../scripts/ssd_giveback.sh) does both.
 
 Queue and payload memory come from the initiator and never from DRAM allocated by the module. With GPU memory, `amdgpu` decides where the pinned pages live: in VRAM when the platform permits peer DMA between the SSD and the GPU, otherwise in system memory. Either way the SSD receives valid addresses and the GPU keeps the same pointer.
 
 ### What to verify first
 
-This transport has been compile-tested only. On the first hardware run, check these in order:
+The CUDA initiator has run on an RTX 4080 with NVIDIA's proprietary driver, which needed host payload, host queues and relayed doorbells. The HIP initiator has been compile-tested only. On the first run on new hardware, check these in order:
 
 1. **Memory export (CUDA).** `register_buffer` or `open_link` failing with `ENOTSUP` means the GPU or driver cannot export DMA-BUFs. Set `MFLASHKV_PAYLOAD=host` and `MFLASHKV_QUEUE_MEMORY=host` to keep both in pinned host memory.
 2. **Doorbells.** CUDA writes the registers from the GPU by default; `MFLASHKV_DOORBELL=relay` moves that to a host thread and isolates doorbell problems. HIP uses the host thread by default; `MFLASHKV_DOORBELL=direct` asks the HIP runtime for the direct path and is expected to fail with `ENOTSUP`.

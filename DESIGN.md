@@ -62,7 +62,7 @@ Figures come from the models' published configurations, with K and V stored in 1
 | Memory saved | With a window of 4,096 tokens the K/V tensor of a 1M-token context is 80 MiB instead of 20,480 MiB |
 | Still sized by the context | llama.cpp's indexer cache, 512 bytes per token and sparse layer: 5,120 MiB at 1M tokens. The paper's index is 18 bytes |
 | Rewinding | With a window, a sequence can be cut back by at most half the window, or removed whole. Saving and restoring a session is refused |
-| Store | Host memory, a file, or GPU-driven SSDs. The SSD store compiles and links but has not run on a drive yet. Blocks land in host memory, not GPU memory, so each still crosses to the GPU once when attention uses it |
+| Store | Host memory, a file, or GPU-driven SSDs. On one SSD, all 4.1 million rows paged at decode matched the K/V tensor. Blocks land in host memory, not GPU memory, so each still crosses to the GPU once when attention uses it |
 | MiniMax-M3 | Not started. Its decode path already gathers selected blocks, so the same hook applies |
 
 **Usage.** Build llama.cpp with `-DLLAMA_MFLASHKV_DIR=<this repository>`, then select the store with environment variables when running. Flash attention (`-fa on`), one sequence (`-np 1`) and the default 16-bit K/V cache are required; without them llama.cpp runs unpaged, and ignores the window with a warning.
@@ -115,6 +115,19 @@ Runs on an RTX 4080 with the expert weights in host memory: a 37,600-token promp
 | File, one thread | 8,192 blocks, 64 MiB | 64K | 3.0 GiB | 162 | 8.8 |
 
 The gap between stock and the host memory rows is the cost of the hook itself, which runs on the CPU and copies the selected rows to the GPU.
+
+Runs with the SSD store on the same RTX 4080, on 2026-12-07. The drive is one DRAM-less MAXIO MAP1602 on a PCIe 4.0 x1 link, with host queues and relayed doorbells because NVIDIA's proprietary driver cannot export GPU memory. The prompt is longer than in the table above, so compare the rows of this table with each other only. A block is 8 KiB and holds four tokens of one layer. Each run generates 200 tokens.
+
+| Store | Cache | Window | Context | Prompt tokens | GPU memory | Prompt, tokens/s | Generation, tokens/s | Misses |
+|---|---|---|---|---|---|---|---|---|
+| Host memory, verifying | 4,096 blocks | None | 64K | 59,500 | | 817 | 20.2 | 6.45 million |
+| SSD, verifying | 4,096 blocks | None | 64K | 59,500 | | 517 | 11.2 | 6.44 million |
+| Host memory | 32,768 blocks | 4,096 | 64K | 59,500 | 2.8 GiB | 823 | 53.7 | 4.80 million |
+| SSD | 32,768 blocks | 4,096 | 64K | 59,500 | 2.8 GiB | 542 | 41.7 | 4.78 million |
+| Host memory | 32,768 blocks | 4,096 | 256K | 235,000 | 4.6 GiB | 618 | 48.6 | 51.2 million |
+| SSD | 32,768 blocks | 4,096 | 256K | 235,000 | 4.7 GiB | 318 | 36.3 | 51.1 million |
+
+Both verifying runs compared 4,075,520 rows without a difference. The prompt on the SSD takes about 40 seconds longer than in host memory at 64K and about 6 minutes longer at 256K, which is 6 to 8 microseconds per missed block in every pair of runs. That matches the drive's rate under the Linux driver, about 300,000 random 4 KiB reads per second, so the GPU-driven path adds little of its own. Prompt processing misses on most reads whatever the cache size, so the drive's read rate bounds it. Generation reuses blocks from token to token and gains from a larger cache. The share of time spent on misses grows with the context: at 256K the SSD halves the prompt rate.
 
 **Limits at a 1M-token context.** The K/V tensor no longer grows with the context, but these do, or constrain how the context is used:
 
