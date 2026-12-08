@@ -30,7 +30,7 @@ Qwen4 figures are measured. MiniMax-M3 figures are computed from the metadata of
 - **Unrotated K/V rows.** llama.cpp can rotate K and V before caching them. The Qwen4 hook pages a layer only when it is not rotated.
 - **Blocks that never change.** A block is written once, when its last token arrives. The cache drops evicted blocks without writing them back.
 - **A window at least one batch plus the unfinished rows.** The K/V tensor keeps the newest tokens, which no block holds yet. llama.cpp raises a smaller window.
-- **With a window, tokens leave only from the end.** A session cannot be saved or restored, positions cannot be shifted, and a cut can reach back over at most half of the window.
+- **With a window, only the newest tokens can be removed.** llama.cpp can drop the last tokens of the conversation, as it does to regenerate a reply, but only as many as half of the window. It cannot drop the oldest tokens to make room, shift positions, or save and restore a session.
 - **Verification on the synthetic model.** `test-llama-archs -a '^<arch>$'` must give the same logits with and without the pager, with and without a window, on CPU and CUDA. That test decodes batches only, and its models select every block. [tests/llama_decode_check.cpp](tests/llama_decode_check.cpp) covers batches and single tokens around a restored session and cut sequences, and [tests/gguf_set_u32.py](tests/gguf_set_u32.py) lowers a synthetic model's top-k so that the selection matters. On the real model, `LLAMA_KV_PAGER_VERIFY=1` compares every row paged at decode with the K/V tensor.
 
 ## Qwen4-35B-A3B
@@ -59,6 +59,13 @@ The hook is complete on the synthetic model: prompt batches and single tokens at
 | `test-llama-archs` with a window of 68 rows in a context of 256 | Pass |
 
 The error of 1e-7 is rounding. Unpaged batches differ from unpaged single tokens by 3e-7 on the same input, and single tokens match between paged and unpaged to 1e-13, both on CPU. Two deliberate faults, a token that sees one later row of its own block and a block that is never read, gave 2e-4 and 7e-4. Lowering the top-k to 3 changes the unpaged logits by 1.6e-2, so that run does exercise the selection.
+
+**Limits**
+
+- **With a window, only the newest tokens can be removed.** The last tokens of the conversation can be dropped, as llama.cpp does to regenerate a reply, but only as many as half of the window. The oldest tokens cannot be dropped to make room, positions cannot be shifted, and a session cannot be saved or restored. This follows from the window and stays.
+- **Removing recent tokens from the middle stops the next decode.** With a window the cache accepts the removal and the next decode aborts with an error. Refusing the removal up front would be better and is not done yet.
+- **A large batch reserves a lot of memory.** Up to 512 MiB per head group at a batch of 512, for the blocks its tokens may pick. A smaller batch size bounds it. This worst case stays.
+- **Only the synthetic model has been run.** It has 1 sparse layer, 2 head groups and a block of 4 tokens, against 57, 4 and 128 in the real model. This goes once the real model is measured.
 
 **What differs from Qwen4**
 
