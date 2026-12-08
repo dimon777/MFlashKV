@@ -65,7 +65,7 @@ Each model selects and lays out its blocks differently, so each needs its own ho
 | Still sized by the context | llama.cpp's indexer cache, 512 bytes per token and sparse layer: 5,120 MiB at 1M tokens. The paper's index is 18 bytes |
 | Rewinding | With a window, a sequence can be cut back by at most half the window, or removed whole. Saving and restoring a session is refused |
 | Store | Host memory, a file, or GPU-driven SSDs. On one SSD, all 4.1 million rows paged at decode matched the K/V tensor. Blocks land in host memory, not GPU memory, so each still crosses to the GPU once when attention uses it |
-| MiniMax-M3 | Not started. Its decode path already gathers selected blocks. Prompt batches and its three dense layers need more work: [plan](MODELS.md#minimax-m3) |
+| MiniMax-M3 | Hook complete on llama.cpp's synthetic model: batches, single tokens and a window for the sparse layers. Not run on the real model: [notes](MODELS.md#minimax-m3) |
 
 **Usage.** Build llama.cpp with `-DLLAMA_MFLASHKV_DIR=<this repository>`, then select the store with environment variables when running. Flash attention (`-fa on`), one sequence (`-np 1`) and the default 16-bit K/V cache are required; without them llama.cpp runs unpaged, and ignores the window with a warning.
 

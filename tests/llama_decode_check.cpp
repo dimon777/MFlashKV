@@ -15,6 +15,9 @@
 // The synthetic models select every block. To exercise the selection, lower the top-k first:
 //   tests/gguf_set_u32.py models/minimax-m3-moe.gguf models/m3-topk3.gguf minimax-m3.attention.indexer.top_k 3
 //
+// A window cannot save or restore a session. Give both runs a fourth argument, `nostate`, to leave that out:
+//   LLAMA_KV_PAGER=mem LLAMA_KV_PAGER_WINDOW=68 LLAMA_KV_PAGER_SLOTS=24 build/test/llama_decode_check models/minimax-m3-moe.gguf 99 win.bin nostate
+//
 // NGL is the number of layers on the GPU. This file is not built by the Makefile: it needs a llama.cpp build.
 #include "llama.h"
 #include <cstdio>
@@ -22,7 +25,8 @@
 #include <vector>
 
 int main(int argc, char ** argv) {
-    if (argc != 4) { fprintf(stderr, "usage: decode MODEL NGL OUT\n"); return 2; }
+    if (argc != 4 && argc != 5) { fprintf(stderr, "usage: decode MODEL NGL OUT [nostate]\n"); return 2; }
+    const bool restore = argc == 4;
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = atoi(argv[2]);
@@ -54,14 +58,16 @@ int main(int argc, char ** argv) {
     run(pos, 50); pos += 50;                          // prompt batch: 12 whole blocks of 4 and a part
     for (int i = 0; i < 40; ++i) { run(pos++, 1); }   // single tokens
     // save, clear and restore: the pager's blocks are no longer known to be current
-    std::vector<uint8_t> state(llama_state_seq_get_size(ctx, 0));
-    llama_state_seq_get_data(ctx, state.data(), state.size(), 0);
-    llama_memory_clear(mem, true);
-    if (llama_state_seq_set_data(ctx, state.data(), state.size(), 0) == 0) { fprintf(stderr, "restore failed\n"); return 1; }
+    if (restore) {
+        std::vector<uint8_t> state(llama_state_seq_get_size(ctx, 0));
+        llama_state_seq_get_data(ctx, state.data(), state.size(), 0);
+        llama_memory_clear(mem, true);
+        if (llama_state_seq_set_data(ctx, state.data(), state.size(), 0) == 0) { fprintf(stderr, "restore failed\n"); return 1; }
+    }
     for (int i = 0; i < 30; ++i) { run(pos++, 1); }
     // cut the last 21 tokens and continue from there
     pos -= 21;
-    llama_memory_seq_rm(mem, 0, pos, -1);
+    if (!llama_memory_seq_rm(mem, 0, pos, -1)) { fprintf(stderr, "cut refused\n"); return 1; }
     for (int i = 0; i < 30; ++i) { run(pos++, 1); }
     run(pos, 37); pos += 37;                          // another batch, then single tokens again
     for (int i = 0; i < 30; ++i) { run(pos++, 1); }
@@ -70,7 +76,7 @@ int main(int argc, char ** argv) {
     run(pos, 22); pos += 22;
     // cut 9 tokens and go on with batches: the first cannot use the pager, the later ones can
     pos -= 9;
-    llama_memory_seq_rm(mem, 0, pos, -1);
+    if (!llama_memory_seq_rm(mem, 0, pos, -1)) { fprintf(stderr, "cut refused\n"); return 1; }
     run(pos, 3); pos += 3;
     run(pos, 2); pos += 2;
     run(pos, 41); pos += 41;
