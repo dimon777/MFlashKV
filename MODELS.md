@@ -6,7 +6,7 @@ The pager, the block cache and the stores are shared by all models. Each model n
 
 | | Qwen4-35B-A3B | MiniMax-M3 |
 |---|---|---|
-| Hook | Done, verified on an SSD | Done on the synthetic model: batches, single tokens and the window. Not run on the real model |
+| Hook | Done, verified on an SSD | Done on synthetic models, one of them with the real attention shape: batches, single tokens and the window. Not run on the real model |
 | Graph file in the fork | `src/models/qwen4exp.cpp` | `src/models/minimax-m3.cpp` |
 | Layers | 40, of which 10 sparse | 60, of which 57 sparse |
 | Other layers | Linear attention, no K/V history | 3 leading layers with dense attention over the whole context |
@@ -31,7 +31,8 @@ Qwen4 figures are measured. MiniMax-M3 figures are computed from the metadata of
 - **Blocks that never change.** A block is written once, when its last token arrives. The cache drops evicted blocks without writing them back.
 - **A window at least one batch plus the unfinished rows.** The K/V tensor keeps the newest tokens, which no block holds yet. llama.cpp raises a smaller window.
 - **With a window, only the newest tokens can be removed.** llama.cpp can drop the last tokens of the conversation, as it does to regenerate a reply, but only as many as half of the window. It cannot drop the oldest tokens to make room, shift positions, or save and restore a session.
-- **Verification on the synthetic model.** `test-llama-archs -a '^<arch>$'` must give the same logits with and without the pager, with and without a window, on CPU and CUDA. That test decodes batches only, and its models select every block. [tests/llama_decode_check.cpp](tests/llama_decode_check.cpp) covers batches and single tokens around a restored session and cut sequences, and [tests/gguf_set_u32.py](tests/gguf_set_u32.py) lowers a synthetic model's top-k so that the selection matters. On the real model, `LLAMA_KV_PAGER_VERIFY=1` compares every row paged at decode with the K/V tensor.
+- **Verification on the synthetic model.** `test-llama-archs -a '^<arch>$'` must give the same logits with and without the pager, with and without a window, on CPU and CUDA. That test decodes batches only, and its models select every block and have one or two sparse layers. [tests/llama_decode_check.cpp](tests/llama_decode_check.cpp) covers batches and single tokens around a restored session and cut sequences, and [tests/gguf_set_u32.py](tests/gguf_set_u32.py) lowers a synthetic model's top-k so that the selection matters. On the real model, `LLAMA_KV_PAGER_VERIFY=1` compares every row paged at decode with the K/V tensor.
+- **Exact checks on a deep model.** Rounding grows with depth, so on a model with many sparse layers the logits no longer separate rounding from a wrong row. Rely there on the row comparison and, for MiniMax-M3, on the visibility check that `LLAMA_KV_PAGER_VERIFY=1` also runs.
 
 ## Qwen4-35B-A3B
 
@@ -47,7 +48,27 @@ The hook is in place and has run on a GPU-driven SSD. [Measurements](DESIGN.md#o
 
 The hook is complete on the synthetic model: prompt batches and single tokens attend through the pager, and `LLAMA_KV_PAGER_WINDOW` shrinks the sparse layers' K/V tensors to the newest rows. The dense layers keep a row per token.
 
-**State.** Checked on llama.cpp's synthetic MiniMax-M3 model only: 2 layers of which 1 is sparse, 2 head groups, a block of 4 tokens. The real model has not been run, so there are no speed or memory figures for it.
+**State.** Checked on two synthetic models. The real model has not been run, so there are no speed or memory figures for it.
+
+**Model with the real attention shape.** `LLAMA_TEST_M3_REAL=1 test-llama-archs -a '^minimax-m3$' -o DIR` in the fork writes a 2.6 GB model with 60 layers of which 3 dense, 64 heads in 4 key/value groups, 128-wide keys, blocks of 128 tokens and top-k 16. Its embedding is 512 wide and it has 2 small experts, so its K/V, its blocks and its selection are those of the published model while its weights fit a 16 GB GPU. The decode check ran on it with `block=128 batch=512`: 13,536 tokens up to position 12,576, which is 98 blocks, on CUDA.
+
+| Check on the real-shape model | Result |
+|---|---|
+| Unpaged, twice | Bit-identical, 66 to 70 s |
+| Rows read through the pager against the K/V tensor, 256-block cache | All 1,961,892,736 match. 15.3 million of 15.3 million block reads missed the cache |
+| The same with a 32,768-block cache | All match, no misses |
+| Positions visible through the pager against the stock path, every token and group | All match |
+| Paged against unpaged logits | Normalized squared error 6.6e-5 |
+| Window of 2,048 rows in a context of 16,384, against unpaged without the restored session | 6.6e-5 |
+| Unpaged batches against unpaged single tokens, for scale | 1.3e-4 |
+
+The logit error is below this model's own rounding between batches and single tokens, and it cannot rule out a wrong row at this depth. The two exact checks do that. The visibility check stopped at the first affected token when a fault was injected.
+
+The window shrank the K/V tensors from 1,920 MiB to 324 MiB: 228 MiB for the 57 sparse layers and 96 MiB for the 3 dense ones, which keep every row. The 456 MiB selection index did not change.
+
+Paging costs time even when every block is in the cache: 4 min 51 s against 66 s unpaged on this model, and 19 min with the row comparison. The model computes little per token, so most of that is the pager's own work: 228 reads per token on one CPU thread, each with copies between the GPU and the host. The cost of cache misses was not timed separately: the 256-block run also compared rows. This overhead is not measured per token yet and will bound generation speed on the real model.
+
+**Small model.** llama.cpp's stock synthetic model: 2 layers of which 1 is sparse, 2 head groups, a block of 4 tokens.
 
 | Check, CPU and CUDA | Result |
 |---|---|
@@ -65,7 +86,8 @@ The error of 1e-7 is rounding. Unpaged batches differ from unpaged single tokens
 - **With a window, only the newest tokens can be removed.** The last tokens of the conversation can be dropped, as llama.cpp does to regenerate a reply, but only as many as half of the window. The oldest tokens cannot be dropped to make room, positions cannot be shifted, and a session cannot be saved or restored. This follows from the window and stays.
 - **Removing recent tokens from the middle stops the next decode.** With a window the cache accepts the removal and the next decode aborts with an error. Refusing the removal up front would be better and is not done yet.
 - **A large batch reserves a lot of memory.** Up to 512 MiB per head group at a batch of 512, for the blocks its tokens may pick. A smaller batch size bounds it. This worst case stays.
-- **Only the synthetic model has been run.** It has 1 sparse layer, 2 head groups and a block of 4 tokens, against 57, 4 and 128 in the real model. This goes once the real model is measured.
+- **Only synthetic models have been run.** One has the real model's layers, head groups, block size and top-k, with random weights and a narrow embedding. Speed, memory and the block choices of trained weights are unknown until the real model is measured.
+- **Paging is slow per read.** Each token makes 228 pager reads on one CPU thread. On the real-shape model a fully cached paged run took 4.4 times the unpaged time. Not optimized yet.
 
 **What differs from Qwen4**
 
