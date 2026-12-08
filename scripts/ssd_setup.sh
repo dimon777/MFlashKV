@@ -27,6 +27,8 @@ fi
 [ $# -ge 1 ] || die "usage: $0 [-n] DRIVE...   (0000:06:00.0 or /dev/nvme1n1)"
 [ $# -le 8 ] || die "the target takes at most eight drives"
 need_root
+# A drive the module already holds has no /dev name, so say that before a name fails to resolve.
+[ ! -d "/sys/module/$MODULE" ] || die "$MODULE is already loaded$([ -f "$STATE" ] && echo " with $(xargs <"$STATE")"); run scripts/ssd_giveback.sh first"
 # Names are resolved once, here. Everything after this uses the PCI address.
 resolved=()
 for drive in "$@"; do
@@ -35,7 +37,6 @@ for drive in "$@"; do
 done
 set -- "${resolved[@]}"
 [ "$(getconf PAGESIZE)" = 4096 ] || die "the target needs 4 KiB pages"
-[ ! -d "/sys/module/$MODULE" ] || die "$MODULE is already loaded; run scripts/ssd_giveback.sh first"
 ko=$ROOT/target/$MODULE.ko
 [ -f "$ko" ] || die "$ko is missing; run 'make target TRANSPORT=local'"
 

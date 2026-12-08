@@ -42,6 +42,17 @@ The hook is in place and has run on a GPU-driven SSD. [Measurements](DESIGN.md#o
 - **The tail is short.** Up to 3 tokens are not in a block yet. Their rows are read from the K/V tensor and appended to the picked rows.
 - **Every attention layer is paged or keeps no history.** That is why the window can cover the whole K/V cache. llama.cpp refuses the window otherwise.
 - **Prompt batches are paged like single tokens.** Each block picked by any token of the batch is read once, and every token gets the list of rows it picked.
+- **The VRAM cache makes a paged token as fast as an unpaged one.** Measured on the real model on an RTX 4080 with the expert weights on the CPU, a prompt of 8,192 tokens and then 300 single tokens, every block in a cache:
+
+  | | Single token | Prompt |
+  |---|---|---|
+  | Unpaged | 15.7 ms | 1,472 tokens/s |
+  | Paged, host cache only | 19.4 ms | 1,216 tokens/s |
+  | Paged, 32,768 blocks (256 MiB) in VRAM | 15.5 ms | 1,291 tokens/s |
+  | The same with a window of 1,024 tokens | 15.7 ms | 1,292 tokens/s |
+
+  The window shrank the K/V tensor from 175 MiB to 20 MiB at this context. `LLAMA_KV_PAGER_VERIFY=1` compared 4,259,840 rows read through the VRAM cache and all matched.
+- **Give the VRAM cache at least one token's blocks.** A token reads up to 5,120 blocks over the 10 sparse layers. With 2,048 slots nearly every read missed the VRAM cache and refilled it.
 - **Output is not reproducible run to run** on this model even at temperature 0, with or without the pager. Compare runs by the verification and the counters, not by the text.
 
 ## MiniMax-M3
@@ -59,6 +70,7 @@ The hook is complete on the synthetic model: prompt batches and single tokens at
 | The same with a 32,768-block cache | All match, no misses |
 | Positions visible through the pager against the stock path, every token and group | All match |
 | Rows and visible positions with the VRAM cache, batch of 128 | All 1,988,061,824 rows and all positions match |
+| The same at a batch of 512, where the VRAM cache evicts and refills | All 1,961,895,296 rows and all positions match |
 | Paged against unpaged logits | Normalized squared error 6.6e-5 |
 | Paged with the VRAM cache against unpaged logits, without and with the window | 6.6e-5 |
 | Window of 2,048 rows in a context of 16,384, against unpaged without the restored session | 6.6e-5 |
@@ -103,7 +115,7 @@ The error of 1e-7 is rounding. Unpaged batches differ from unpaged single tokens
 - **A large batch reserves a lot of memory.** Up to 512 MiB per head group at a batch of 512, for the blocks its tokens may pick. A smaller batch size bounds it. This worst case stays.
 - **Only synthetic models have been run.** One has the real model's layers, head groups, block size and top-k, with random weights and a narrow embedding. Speed, memory and the block choices of trained weights are unknown until the real model is measured.
 - **Prompts are slower through the pager.** 2.5 times on the real-shape model, see Speed above. Single tokens are not.
-- **One read must fit the VRAM cache.** A layer's read for a batch cannot pick more distinct blocks than `LLAMA_KV_PAGER_VRAM_SLOTS` holds. llama.cpp stops with a message: raise the slots or lower the batch size. The VRAM cache holds at most 16.7 million rows, 131,000 blocks of 128 tokens or 8 GiB.
+- **A read larger than the VRAM cache uses the host cache.** When the tokens of a batch may pick more blocks in one layer than `LLAMA_KV_PAGER_VRAM_SLOTS` holds, that batch reads through the host cache, at the host cache's speed. Single tokens still use the VRAM cache. The VRAM cache holds at most 16.7 million rows, 131,000 blocks of 128 tokens or 8 GiB.
 - **The VRAM cache needs the sparse layers on one GPU.** Otherwise the hook falls back to the host cache.
 
 **What differs from Qwen4**
