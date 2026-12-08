@@ -3,26 +3,24 @@
 // Run it without and with LLAMA_KV_PAGER and compare the files.
 //
 //   L=/path/to/llama.cpp
-//   $L/build/bin/test-llama-archs -a '^minimax-m3$' -o models/
+//   LLAMA_CPP=$L scripts/make_synth_m3.sh models/    (writes m3-small, m3-small-topk3 and m3-real-shape)
 //   g++ -std=c++17 -O1 -Wno-deprecated-declarations tests/llama_decode_check.cpp -I$L/include -I$L/ggml/include \
 //       -L$L/build/bin -lllama -Wl,-rpath,$L/build/bin -o build/test/llama_decode_check
-//   build/test/llama_decode_check models/minimax-m3-moe.gguf 99 ref.bin
-//   LLAMA_KV_PAGER=mem LLAMA_KV_PAGER_VERIFY=1 LLAMA_KV_PAGER_SLOTS=24 build/test/llama_decode_check models/minimax-m3-moe.gguf 99 paged.bin
+//   build/test/llama_decode_check models/m3-small.gguf 99 ref.bin
+//   LLAMA_KV_PAGER=mem LLAMA_KV_PAGER_VERIFY=1 LLAMA_KV_PAGER_SLOTS=24 build/test/llama_decode_check models/m3-small.gguf 99 paged.bin
 // The two files differ by rounding, so compare the values, not the bytes. With the synthetic MiniMax-M3 model
 // the normalized squared error is near 1e-7 on CPU and CUDA: batches round differently from single tokens
 // by that much even without the pager. A token that sees one wrong row gives 1e-4 or more.
 //
-// The synthetic models select every block. To exercise the selection, lower the top-k first:
-//   tests/gguf_set_u32.py models/minimax-m3-moe.gguf models/m3-topk3.gguf minimax-m3.attention.indexer.top_k 3
+// m3-small selects every block. m3-small-topk3 is the same model with top-k 3, which exercises the selection.
 //
 // A window cannot save or restore a session. Give both runs `nostate` to leave that out:
-//   LLAMA_KV_PAGER=mem LLAMA_KV_PAGER_WINDOW=68 LLAMA_KV_PAGER_SLOTS=24 build/test/llama_decode_check models/minimax-m3-moe.gguf 99 win.bin nostate
+//   LLAMA_KV_PAGER=mem LLAMA_KV_PAGER_WINDOW=68 LLAMA_KV_PAGER_SLOTS=24 build/test/llama_decode_check models/m3-small.gguf 99 win.bin nostate
 //
 // The token counts suit a block of 4 tokens. For a model with larger blocks give the block size and a batch
-// size: the counts grow in proportion. The fork's generator makes a MiniMax-M3 model with the published
-// model's attention shape (60 layers, 4 K/V groups, blocks of 128, top-k 16) and a narrow embedding:
-//   LLAMA_TEST_M3_REAL=1 $L/build/bin/test-llama-archs -a '^minimax-m3$' -o models/
-//   build/test/llama_decode_check models/minimax-m3-moe.gguf 99 ref.bin block=128 batch=512
+// size: the counts grow in proportion. m3-real-shape has the published model's attention shape (60 layers,
+// 4 K/V groups, blocks of 128, top-k 16) and a narrow embedding:
+//   build/test/llama_decode_check models/m3-real-shape.gguf 99 ref.bin block=128 batch=512
 //
 // NGL is the number of layers on the GPU. This file is not built by the Makefile: it needs a llama.cpp build.
 #include "llama.h"

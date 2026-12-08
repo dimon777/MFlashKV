@@ -61,7 +61,21 @@ The hook is complete on the synthetic model: prompt batches and single tokens at
 
 **State.** Checked on two synthetic models. The real model has not been run, so there are no speed or memory figures for it.
 
-**Model with the real attention shape.** `LLAMA_TEST_M3_REAL=1 test-llama-archs -a '^minimax-m3$' -o DIR` in the fork writes a 2.6 GB model with 60 layers of which 3 dense, 64 heads in 4 key/value groups, 128-wide keys, blocks of 128 tokens and top-k 16. Its embedding is 512 wide and it has 2 small experts, so its K/V, its blocks and its selection are those of the published model while its weights fit a 16 GB GPU. The decode check ran on it with `block=128 batch=512`: 13,536 tokens up to position 12,576, which is 98 blocks, on CUDA.
+**Generating the synthetic models.** The generator is the `test-llama-archs` program of the llama.cpp fork, branch `mflashkv`. [scripts/make_synth_m3.sh](scripts/make_synth_m3.sh) runs it and names the results.
+
+1. Build the fork, see [DESIGN.md](DESIGN.md#open-weight-models-and-llamacpp): `cmake -S . -B build -DGGML_CUDA=ON -DLLAMA_MFLASHKV_DIR=/path/to/MFlashKV` and `cmake --build build -j 20`.
+2. Run `LLAMA_CPP=/path/to/llama.cpp scripts/make_synth_m3.sh OUT_DIR`. It takes a few seconds and needs 2.6 GB in `OUT_DIR`. Without `LLAMA_CPP` it looks for the fork in `../llama.cpp`.
+3. Build and run the decode check on the results as the header of [tests/llama_decode_check.cpp](tests/llama_decode_check.cpp) shows.
+
+| File | What it is |
+|---|---|
+| `m3-small.gguf` | 7 MB, blocks of 4 tokens, selects every block |
+| `m3-small-topk3.gguf` | The same with top-k 3, so that the selection matters |
+| `m3-real-shape.gguf` | 2.6 GB, the published model's attention shape, described below |
+
+The weights are random and come from a seed, 1 unless `-s SEED` is given: the same seed and the same fork build write the same files. The models whose results this file records were generated before the script existed, from other seeds.
+
+**Model with the real attention shape.** With `LLAMA_TEST_M3_REAL=1` set, which the script does for `m3-real-shape.gguf`, the generator writes a 2.6 GB model with 60 layers of which 3 dense, 64 heads in 4 key/value groups, 128-wide keys, blocks of 128 tokens and top-k 16. Its embedding is 512 wide and it has 2 small experts, so its K/V, its blocks and its selection are those of the published model while its weights fit a 16 GB GPU. The decode check ran on it with `block=128 batch=512`: 13,536 tokens up to position 12,576, which is 98 blocks, on CUDA.
 
 | Check on the real-shape model | Result |
 |---|---|
@@ -90,6 +104,21 @@ The window shrank the K/V tensors from 1,920 MiB to 324 MiB: 228 MiB for the 57 
 | Paged, 4,096 blocks in VRAM, 8% of reads miss it | 12.6 ms | 1,224 tokens/s |
 
 A paged single token is no slower than an unpaged one. Each layer makes one read for its 4 head groups, and only the place of each picked block crosses between the GPU and the host. The whole decode check takes 61 s with the VRAM cache, with or without a window, against 66 to 70 s unpaged and 4 min 51 s with the host cache alone.
+
+**On an SSD.** The same run with the blocks on the GPU-driven test SSD (one consumer NVMe drive, host queue memory, relayed doorbells) and 4,096 blocks in VRAM unless noted:
+
+| | Single token | Prompt | Blocks read from the SSD |
+|---|---|---|---|
+| Every block in a cache, 32,768 in VRAM | 12.9 ms | 921 tokens/s | 0 |
+| Host cache of 2,048 blocks, window of 2,048 tokens | 16.3 ms | 619 tokens/s | 82,199 of 1,146,648 |
+| Host cache of 512 blocks, same window | 16.6 ms | 620 tokens/s | 83,941 |
+| Host cache of 512 blocks, no VRAM cache, same window | 223 ms | 305 tokens/s | 1,138,497 |
+
+With every block cached a single token costs what it costs with the memory store. With 8% of the reads going to the SSD it costs 3.4 ms more, a quarter. A block read from the SSD takes 54 to 73 microseconds, about 1 GiB/s. Without the VRAM cache every token reads its 3,420 blocks from the SSD and takes 223 ms, so the VRAM cache is what makes the SSD usable here.
+
+The host cache adds almost nothing behind the VRAM cache: a block the VRAM cache dropped has left the smaller host cache too. It can be small.
+
+Storing is the slow part of a prompt on this drive: 4.3 s for 15,048 blocks, 283 microseconds per block or 220 MiB/s, against 0.9 s with the memory store. The decode check through the SSD, with 1,024 host and 4,096 VRAM blocks, took 87 s and its logits are 6.6e-5 from the unpaged ones, the same as with the memory store. These figures come from random weights. Trained weights will pick blocks differently, and the share of reads that reach the SSD will differ.
 
 Prompts are still 2.5 times slower than unpaged on this model. Of 5.9 s for the 8,192 tokens the pager's own work is 1.4 s: 0.9 s storing blocks and 0.5 s reading. The rest is the copy of the completed blocks' rows to the host and the attention call, which takes one query per row list. This model computes little per token, so the real model will show a smaller ratio.
 
