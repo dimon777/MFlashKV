@@ -16,8 +16,19 @@ sudo apt install cuda-toolkit-13-0
 ```
 
 ### AMD systems
+ROCm 7.2.4 on Debian 12. AMD publishes no Debian repository, so this uses the Ubuntu 22.04 (`jammy`) packages: the `noble` ones did not install here.
+
 ```bash
+wget https://repo.radeon.com/amdgpu-install/7.2.4/ubuntu/jammy/amdgpu-install_7.2.4.70204-1_all.deb
+sudo apt install ./amdgpu-install_7.2.4.70204-1_all.deb
+sudo apt update
+sudo apt install "linux-headers-$(uname -r)"
+sudo apt install amdgpu-dkms              # AMD's kernel driver, only on a machine with a Radeon GPU
+sudo usermod -a -G render,video $LOGNAME  # log in again afterwards
+sudo apt install rocm-hip-runtime-dev     # hipcc and ROCr, all that `make hip` needs
 ```
+
+The full `rocm` package is not needed. `make -j hip` then builds for `gfx1201` (RDNA4) from `/opt/rocm`; set `ROCM` or `ARCH` for another location or GPU family. This install was only used to compile: the HIP backend has not run on a Radeon GPU yet.
 
 ## What problem this solves
 
