@@ -6,7 +6,7 @@ The pager, the block cache and the stores are shared by all models. Each model n
 
 | | Qwen4-35B-A3B | MiniMax-M3 |
 |---|---|---|
-| Hook | Done, verified on an SSD | Done on synthetic models, one of them with the real attention shape: batches, single tokens and the window. Not run on the real model |
+| Hook | Done, verified on an SSD | Done: batches, single tokens and the window, on synthetic models and on the real model across 8 GPUs. Not run on the real model with an SSD |
 | Graph file in the fork | `src/models/qwen4exp.cpp` | `src/models/minimax-m3.cpp` |
 | Layers | 40, of which 10 sparse | 60, of which 57 sparse |
 | Other layers | Linear attention, no K/V history | 3 leading layers with dense attention over the whole context |
@@ -59,7 +59,7 @@ The hook is in place and has run on a GPU-driven SSD. [Measurements](DESIGN.md#o
 
 The hook is complete on the synthetic model: prompt batches and single tokens attend through the pager, and `LLAMA_KV_PAGER_WINDOW` shrinks the sparse layers' K/V tensors to the newest rows. The dense layers keep a row per token.
 
-**State.** Checked on two synthetic models. The real model has not been run, so there are no speed or memory figures for it.
+**State.** Checked on two synthetic models on CUDA and ROCm, and run on the real model across 8 Radeon GPUs, see [On AMD Radeon GPUs](#on-amd-radeon-gpus). The real model has not been run with its blocks on an SSD or at a long context.
 
 **Generating the synthetic models.** The generator is the `test-llama-archs` program of the llama.cpp fork, branch `mflashkv`. [scripts/make_synth_m3.sh](scripts/make_synth_m3.sh) runs it and names the results.
 
@@ -142,10 +142,42 @@ The error of 1e-7 is rounding. Unpaged batches differ from unpaged single tokens
 - **With a window, only the newest tokens can be removed.** The last tokens of the conversation can be dropped, as llama.cpp does to regenerate a reply, but only as many as half of the window. The oldest tokens cannot be dropped to make room, positions cannot be shifted, and a session cannot be saved or restored. This follows from the window and stays.
 - **Removing recent tokens from the middle stops the next decode.** With a window the cache accepts the removal and the next decode aborts with an error. Refusing the removal up front would be better and is not done yet.
 - **A large batch reserves a lot of memory.** Up to 512 MiB per head group at a batch of 512, for the blocks its tokens may pick. A smaller batch size bounds it. This worst case stays.
-- **Only synthetic models have been run.** One has the real model's layers, head groups, block size and top-k, with random weights and a narrow embedding. Speed, memory and the block choices of trained weights are unknown until the real model is measured.
+- **The real model has only run at a short context with random tokens.** Up to 12,576 tokens, with every block in a cache. The block choices of trained weights on real text at a long context, and so the share of reads that reach an SSD, are not measured.
 - **Prompts are slower through the pager.** 2.5 times on the real-shape model, see Speed above. Single tokens are not.
 - **A read larger than the VRAM cache uses the host cache.** When the tokens of a batch may pick more blocks in one layer than `LLAMA_KV_PAGER_VRAM_SLOTS` holds, that batch reads through the host cache, at the host cache's speed. Single tokens still use the VRAM cache. The VRAM cache holds at most 16.7 million rows, 131,000 blocks of 128 tokens or 8 GiB.
-- **The VRAM cache needs the sparse layers on one GPU.** Otherwise the hook falls back to the host cache.
+- **Tensor-split mode runs unpaged.** With llama.cpp's split mode `tensor`, which spreads each tensor over several GPUs, the pager is off and a window is ignored. The usual layer split is paged, with one VRAM cache per GPU.
+
+### On AMD Radeon GPUs
+
+Run on 8 Radeon AI PRO R9700 (32 GB each) with ROCm 7.2.4, the fork built with `-DGGML_HIP=ON -DGPU_TARGETS=gfx1201`, blocks in the memory store.
+
+**What ROCm needed.** llama.cpp's ROCm backend ran the attention that reads K/V through a row list on the CPU, which copied the whole VRAM cache to the host for every layer. The fork now lets the vector attention kernel take it there. The pager also keeps one VRAM cache per GPU, because a model this size has its sparse layers on all of them.
+
+**Checks.** `test-llama-archs` passes for both models on each of the 8 GPUs and on the CPU, paged and unpaged, with and without the VRAM cache and the window. On one GPU the decode check gives 6e-8 between paged and unpaged logits on the small MiniMax-M3 model with top-k 3, and 2e-9 on a synthetic Qwen4 model.
+
+**The real model.** MiniMax-M3 Q3_K_M, 192 GB, split by layers over the 8 GPUs, a prompt of 8,192 tokens and then 100 single tokens:
+
+| | Single token | Prompt |
+|---|---|---|
+| Unpaged | 48.4 ms | 316 tokens/s |
+| Paged, 4,096 blocks (256 MiB) of VRAM cache per GPU | 65.1 ms | 221 tokens/s |
+| The same with a window of 2,048 tokens | 65.1 ms | 221 tokens/s |
+| Paged, host cache only | 184.6 ms | 112 tokens/s |
+
+A paged token costs a third more than an unpaged one here. On the RTX 4080 it cost the same, so the difference is in the ROCm attention kernel and has not been profiled.
+
+With `LLAMA_KV_PAGER_VERIFY=1` all 24,514,560 rows read through the pager matched the K/V cache and the visibility check found nothing, on a prompt of 2,048 tokens in batches of 128 and 40 single tokens.
+
+The decode check ran with `block=128 batch=512 nostate`, 13,536 tokens of 200,064 logits each. Its logits do not separate rounding from an error on this model: two unpaged runs with batches of 512 and 256 differ by a median of 4.3e-4 per token and agree on the top token for 91.0% of the tokens. Paged against unpaged differs by 4.5e-4 and agrees for 91.1%. Paged with and without the window gives the same bytes. The tokens are random, which makes the logits this sensitive.
+
+**The other models on one GPU**, a prompt of 8,192 tokens and then 300 single tokens:
+
+| | Unpaged | Paged, host cache | Paged, VRAM cache |
+|---|---|---|---|
+| Qwen4-35B-A3B, single token | 14.4 ms | 24.5 ms | 17.8 ms |
+| Qwen4-35B-A3B, prompt | 1,430 tokens/s | 935 tokens/s | 905 tokens/s |
+| MiniMax-M3 real-shape synthetic, single token | 23.9 ms | 132.7 ms | 33.6 ms |
+| MiniMax-M3 real-shape synthetic, prompt | 923 tokens/s | 252 tokens/s | 455 tokens/s |
 
 **What differs from Qwen4**
 

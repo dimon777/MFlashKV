@@ -4,7 +4,8 @@
 #   scripts/make_synth_m3.sh [-s SEED] OUT_DIR
 #
 # The generator is test-llama-archs in the llama.cpp fork (branch mflashkv),
-# which must be built. LLAMA_CPP names the checkout, by default ../llama.cpp.
+# which must be built. LLAMA_CPP names the checkout, by default ../llama.cpp,
+# and LLAMA_BUILD its build directory, by default build.
 # The weights are random, so the models test the paging, not the output.
 #
 #   OUT_DIR/m3-small.gguf       7 MB: blocks of 4 tokens, selects every block
@@ -24,8 +25,8 @@ if [ "${1:-}" = -s ]; then
 fi
 [ $# -eq 1 ] || { echo "usage: $0 [-s SEED] OUT_DIR" >&2; exit 2; }
 out=$1
-gen=${LLAMA_CPP:-$root/../llama.cpp}/build/bin/test-llama-archs
-[ -x "$gen" ] || { echo "FAIL: $gen is missing; build the fork or set LLAMA_CPP" >&2; exit 1; }
+gen=${LLAMA_CPP:-$root/../llama.cpp}/${LLAMA_BUILD:-build}/bin/test-llama-archs
+[ -x "$gen" ] || { echo "FAIL: $gen is missing; build the fork or set LLAMA_CPP and LLAMA_BUILD" >&2; exit 1; }
 mkdir -p "$out"
 tmp=$(mktemp -d "$out/.synth.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
