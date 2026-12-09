@@ -9,8 +9,8 @@ HIPCC := $(ROCM)/bin/hipcc
 override CPPFLAGS += -I$(ROOT)/include -I$(ROCM)/include
 HIPFLAGS := -std=c++17 -O2 -Wall -Wextra -fPIC -MMD -MP $(foreach a,$(ARCH),--offload-arch=$(a))
 LIBS := -L$(ROCM)/lib -Wl,-rpath,$(ROCM)/lib -lhsa-runtime64 -lpthread
-OBJECTS := $(addprefix $(BUILD)/,host.o kernels.o stripe.o)
-EXAMPLES := $(addprefix $(BUILD)/,read write stripe_io)
+OBJECTS := $(addprefix $(BUILD)/,host.o kernels.o stripe.o kvstore.o)
+EXAMPLES := $(addprefix $(BUILD)/,read write stripe_io kvstore_check)
 
 .PHONY: all
 all: $(BUILD)/libmflashkv_hip.a $(EXAMPLES)

@@ -26,6 +26,7 @@ struct alignas(64) DeviceLink : IoLinkDevice {
     uint64_t first_block = 0, block_count = 0;
     uint32_t nsid = 0, qid = 0, depth = 0, lba_bytes = 0;
     uint32_t max_polls = 0; // stale CQ polls allowed per wave
+    uint32_t fua = 1;       // writes carry Force Unit Access
     nvme::Command* sq = nullptr;
     const volatile nvme::Completion* cq = nullptr;
     // The SSD's registers, or shadow words that a host relay forwards to them.

@@ -158,6 +158,7 @@ int open_stripe(const StripeOptions& options, Stripe* out) {
         context.doorbell = options.doorbell;
         context.relay_idle_us = options.relay_idle_us;
         context.max_polls = options.max_polls;
+        context.fua = options.fua;
         rc = create_context(context, &s->contexts[d]);
         LinkOptions link;
         link.qid = options.qid;

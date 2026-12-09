@@ -34,6 +34,9 @@ struct ContextOptions {
     // Stale NVMe CQ polls allowed per wave before the link faults. HIP device
     // code has no clock, so this bounds the wait by iterations.
     uint32_t max_polls = 50000000;
+    // Writes carry Force Unit Access: the SSD completes one only when the block
+    // is on its media. Without it the SSD may hold the block in its write cache.
+    bool fua = true;
 };
 struct LinkOptions {
     uint32_t qid = 1;
@@ -41,10 +44,10 @@ struct LinkOptions {
     uint64_t block_count = 0; // zero selects the remainder of the namespace
 };
 
-// Borrowed GPU memory that the SSD can address. Requests carry the lkey of
-// the registration that covers their page.
+// Memory that the SSD can address. Requests carry the address of a page and
+// the lkey of the registration that covers it.
 struct BufferView {
-    uint8_t* address = nullptr;
+    uint8_t* address = nullptr; // GPU address, or the host address of a host buffer
     uint64_t bytes = 0;
     uint32_t lkey = 0;
 };
@@ -52,6 +55,7 @@ static_assert(std::is_trivially_copyable_v<BufferView>);
 struct IoBuffer {
     IoContext* context = nullptr;
     BufferView view{};
+    uint8_t* host = nullptr; // allocate_host_buffer: the pages in this process
     IoBuffer() = default;
     IoBuffer(const IoBuffer&) = delete;
     IoBuffer& operator=(const IoBuffer&) = delete;
@@ -72,9 +76,17 @@ struct IoLink {
 // close_context; the process needs CAP_SYS_RAWIO.
 [[nodiscard]] int create_context(const ContextOptions&, IoContext**);
 // A page-aligned range of hipMalloc memory, in whole 4 KiB pages. The SSD's
-// mapping lasts until close_context, so a context accepts 64 registrations
-// and links in total over its lifetime.
+// mapping lasts until close_context, so a context accepts 64 registrations,
+// host buffers and links in total over its lifetime.
 [[nodiscard]] int register_buffer(IoContext*, void* gpu_address, size_t bytes, IoBuffer*);
+// Pinned host pages that the SSD reads into and writes from. The GPU never
+// touches a payload page, so they are not mapped for it: view.address is the
+// host address. The context owns them.
+[[nodiscard]] int allocate_host_buffer(IoContext*, size_t bytes, IoBuffer*);
+// Lets this context's SSD address a host buffer that another context
+// allocated, so one page can serve several SSDs. The buffer keeps its
+// address and gets this context's lkey. Close the owning context last.
+[[nodiscard]] int share_host_buffer(IoContext*, const IoBuffer& source, IoBuffer*);
 // Requests that name the lkey are rejected from now on.
 [[nodiscard]] int unregister_buffer(IoBuffer*);
 // Creates NVMe queue pair `qid`. A queue serves one link per target start.

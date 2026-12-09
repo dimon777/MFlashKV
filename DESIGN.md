@@ -28,7 +28,7 @@ sudo usermod -a -G render,video $LOGNAME  # log in again afterwards
 sudo apt install rocm-hip-runtime-dev     # hipcc and ROCr, all that `make hip` needs
 ```
 
-The full `rocm` package is not needed. `make -j hip` then builds for `gfx1201` (RDNA4) from `/opt/rocm`; set `ROCM` or `ARCH` for another location or GPU family. This install was only used to compile: the HIP backend has not run on a Radeon GPU yet.
+The full `rocm` package is not needed. `make -j hip` then builds for `gfx1201` (RDNA4) from `/opt/rocm`; set `ROCM` or `ARCH` for another location or GPU family. The HIP backend has since run on 8 Radeon AI PRO R9700 with a real SSD, see [FINDINGS.md](FINDINGS.md).
 
 ## What problem this solves
 
@@ -290,7 +290,7 @@ When the GPU and SSD share a host, the NIC is still on every operation:
 
 This design serves a GPU and an SSD in one machine. It is implemented for NVIDIA CUDA and for AMD HIP (RDNA4, `gfx1201`). Both use the same kernel transport and the same device protocol.
 
-> **Status:** the kernel module builds against Linux 6.14, the CUDA backend builds with `nvcc`, the HIP sources compile for `gfx1201`, and the device protocol passes `make test` against a simulated SSD. Neither backend has yet run on a GPU and SSD.
+> **Status:** both backends have run on a GPU and one real SSD: CUDA on an RTX 4080, HIP on a Radeon AI PRO R9700. On both machines the SSD moves payload to and from pinned host pages, not VRAM. What the Radeon runs needed is in [FINDINGS.md](FINDINGS.md).
 
 ### The idea
 
@@ -333,7 +333,7 @@ Where the GPU's memory can be exported depends on the driver:
 
 ### Queues
 
-`open_link` allocates 2 MiB for one queue pair, zeroes it, maps it as above, and calls `MFLASHKV_LOCAL_QUEUE`. The module checks that the SQ and the CQ are each contiguous as the SSD sees them, then creates the queue pair there. Queue memory is GPU memory by default. `QueueMemory::Host` places it in pinned host memory that the GPU maps, which is slower to access but a useful fallback.
+`open_link` allocates 2 MiB for one queue pair, zeroes it, maps it as above, and calls `MFLASHKV_LOCAL_QUEUE`. On HIP the allocation is uncached GPU memory, and the two queues go on whatever runs of it are contiguous for the SSD, at the deepest depth that fits. The module checks that the SQ and the CQ are each contiguous as the SSD sees them, then creates the queue pair there. Queue memory is GPU memory by default. `QueueMemory::Host` places it in pinned host memory that the GPU maps, which is slower to access but a useful fallback.
 
 ### Doorbells
 
@@ -370,16 +370,16 @@ HIP device code has no clock, so both backends bound a wave's wait by a poll cou
 
 The first mapping makes the calling process the controller's owner. When the owner exits, or on `target_ctl stop`, the module revokes the doorbell mappings, disables the controller, and then unpins every range. The kernel holds its own reference to mapped GPU memory until then, so an application that frees memory early cannot expose the SSD to a dangling address.
 
-### What is not yet proven
+### What real runs settled
 
-These depend on hardware behavior that only a real run can settle. The [target guide](target/README.md#what-to-verify-first) lists the symptom and fallback for each.
+These depend on hardware behavior that only a real run can settle. The [target guide](target/README.md#what-to-verify-first) lists the symptom and fallback for each, and [FINDINGS.md](FINDINGS.md) has the Radeon runs in full.
 
-| Question | Why it matters |
-|---|---|
-| Does the GPU see completions the SSD writes while a kernel is running? | Finish polls the CQ in place. Stale reads would look like timeouts. |
-| Does the SSD see the GPU's SQ stores before the doorbell arrives? | Design 1 enforces this with a fenced readback. Design 2 relies on the SQ stores reaching memory before the doorbell store does. |
-| Does a GPU store to the doorbell arrive as one four-byte write? | The page holds neighboring queues' doorbells. `Direct` assumes the GPU writes exactly the word it was asked to. |
-| Is the queue allocation contiguous for the SSD? | NVMe queues must be contiguous. A fragmented range is refused with `EXDEV`. |
+| Question | Why it matters | Answer |
+|---|---|---|
+| Does the GPU see completions the SSD writes while a kernel is running? | Finish polls the CQ in place. Stale reads would look like timeouts. | Yes on both machines. |
+| Does the SSD see the GPU's SQ stores before the doorbell arrives? | Design 1 enforces this with a fenced readback. Design 2 relies on the SQ stores reaching memory before the doorbell store does. | On Radeon only when the queue is uncached GPU memory, which the HIP backend now allocates. On the RTX 4080 with host queues, yes. |
+| Does a GPU store to the doorbell arrive as one four-byte write? | The page holds neighboring queues' doorbells. `Direct` assumes the GPU writes exactly the word it was asked to. | Still open: both machines ran with relayed doorbells. |
+| Is the queue allocation contiguous for the SSD? | NVMe queues must be contiguous. A fragmented range is refused with `EXDEV`. | Not on Radeon, where the exported memory lands in scattered system RAM. The HIP backend places the queues on contiguous runs and lowers the depth to fit. |
 
 ## Choosing between the designs
 

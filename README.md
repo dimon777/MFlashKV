@@ -203,7 +203,7 @@ The three environment variables above apply. With `MFLASHKV_PAYLOAD=host`, every
 
 The [read](examples/hip/read.cc) and [write](examples/hip/write.cc) examples run on one host that holds both the GPU and the SSD. There is no NIC, no endpoint file and no `target_ctl` step: the example opens `/dev/mflashkv_target`, creates the queue and owns the controller until it exits.
 
-> **Status:** the kernel module builds against Linux 6.14, the HIP sources compile for `gfx1201`, and the device protocol passes `make test` against a simulated SSD. The backend has not yet run on a GPU and SSD. [What to verify first](target/README.md#what-to-verify-first)
+> **Status:** the backend has run on a Radeon AI PRO R9700 and one NVMe SSD with Linux 6.12: the read and write examples, and the KV store that llama.cpp uses. Striping over several SSDs has only been compiled. [What the first runs found](FINDINGS.md) · [What to verify first](target/README.md#what-to-verify-first)
 
 1. Build the library and examples in `build/hip/gfx1201/`. Set `ROCM` if ROCm is not in `/opt/rocm`, and `ARCH` for another GPU family.
 

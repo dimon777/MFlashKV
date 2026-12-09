@@ -150,7 +150,7 @@ static long local_queue_ioctl(struct file *owner,unsigned long arg)
     resource_size_t sqdb;
     int ret;
     if(copy_from_user(&r,(void __user*)arg,sizeof(r)))return -EFAULT;
-    if(r.reserved || r.handle>=MFLASHKV_LOCAL_MAPS)return -EINVAL;
+    if((r.max_depth && (r.max_depth<2 || !is_power_of_2(r.max_depth))) || r.handle>=MFLASHKV_LOCAL_MAPS)return -EINVAL;
     mutex_lock(&target_lock);
     ret=local_owned(owner,r.index);
     if(ret)goto out;
@@ -159,6 +159,7 @@ static long local_queue_ioctl(struct file *owner,unsigned long arg)
     m=&local_maps[r.index][r.handle];
     if(!m->buffer){ret=-ENOENT;goto out;}
     if(t->state){ret=-EBUSY;goto out;}
+    if(r.max_depth && r.max_depth<t->ep.depth)t->ep.depth=r.max_depth;
     ret=local_queue_range(m,r.sq_offset,(size_t)t->ep.depth*64,&t->sq_dma);
     if(!ret)ret=local_queue_range(m,r.cq_offset,(size_t)t->ep.depth*16,&t->cq_dma);
     if(ret)goto out;

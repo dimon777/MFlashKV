@@ -57,6 +57,8 @@ MFLASHKV_LOCAL_FN inline bool fill(DeviceLink* q, Lane L, Operation op, const Io
         nvme::Command cmd{};
         nvme::fill_rw(cmd, opcode, nvme::advance_cid(q->next_cid, i), q->nsid, dma,
                       q->first_block + req[i].block_id, lbas);
+        if (!q->fua)
+            cmd.control = 0;
         q->sq[(q->tail + i) % q->depth] = cmd;
         set_status(results[i], IoCode::Pending);
     }

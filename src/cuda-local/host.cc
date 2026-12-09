@@ -323,6 +323,7 @@ int open_link(IoContext* c, const LinkOptions& options, IoLink* out) {
     image.depth = r.depth;
     image.lba_bytes = r.lba_bytes;
     image.max_polls = c->options.max_polls;
+    image.fua = c->options.fua;
     image.sq = reinterpret_cast<nvme::Command*>(static_cast<char*>(l.queue) + kSqOffset);
     image.cq = reinterpret_cast<const volatile nvme::Completion*>(static_cast<char*>(l.queue) + kCqOffset);
     image.buffers = c->d_buffers;

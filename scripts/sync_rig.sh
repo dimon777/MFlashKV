@@ -14,5 +14,6 @@ host=$1
 dir=${2:-repo/github}
 for src in "$root" "${LLAMA_CPP:-$root/../llama.cpp}"; do
     rsync -rlci --exclude='.git/' --exclude='build*/' --exclude='build*.log' --exclude='*.o' --exclude='*.ko' --exclude='*.mod*' \
+        --exclude='.*.cmd' --exclude='modules.order' --exclude='Module.symvers' --exclude='target_ctl' \
         --exclude='*.deb' --exclude='*.gguf' --exclude='.claude/' "$src/" "$host:$dir/$(basename "$src")/"
 done

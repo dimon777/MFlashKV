@@ -8,7 +8,7 @@ The root README walks through target setup, endpoint exchange, block I/O and shu
 
 | Parameter | Behavior |
 |---|---|
-| `bdfs`, `serials` | Entries at the same index identify one controller. The module accepts up to eight NVMe PCI controllers with vendor ID `0x1e3b`, MAXIO `0x1e4b`, Samsung `0x144d`, Phison `0x1987` or Huawei `0x19e5` and uses namespace ID (NSID) 1. |
+| `bdfs`, `serials` | Entries at the same index identify one controller. The module accepts up to eight NVMe PCI controllers with vendor ID `0x1e3b`, MAXIO `0x1e4b`, Samsung `0x144d`, Phison `0x1987`, Micron/Crucial `0xc0a9` or Huawei `0x19e5` and uses namespace ID (NSID) 1. |
 | `queue_depth`, `queue_depths` | The default depth is 256. Use the per-QID list to override individual depths. `queue_count` selects 1–160 NVMe I/O queue pairs per controller (default 160). The controller must support that count and the maximum configured depth. |
 
 Select the transport when building the SSD target. The verbs and URMA variants use `target_ctl stop INDEX` after the initiator exits; the [local variant](#same-host--local) has its own lifecycle. Endpoint files contain access keys and must stay private.
@@ -58,7 +58,7 @@ The initiator process drives the module through `/dev/mflashkv_target` and needs
 | Step | Behavior |
 |---|---|
 | `MFLASHKV_LOCAL_MAP` | Attaches a DMA-BUF range to the SSD, pins it and returns one SSD DMA address per 4 KiB page. A controller holds up to 64 ranges. The first call makes the calling file the controller's owner. |
-| `MFLASHKV_LOCAL_QUEUE` | Creates one NVMe queue pair inside a mapped range. The SQ and CQ must each be contiguous in the SSD's address space; a fragmented range fails with `EXDEV`. The caller zeroes the queue memory first. |
+| `MFLASHKV_LOCAL_QUEUE` | Creates one NVMe queue pair inside a mapped range. The SQ and CQ must each be contiguous in the SSD's address space; a fragmented range fails with `EXDEV`. The caller zeroes the queue memory first. `max_depth`, a power of two, makes the queue shallower than the module's depth for a caller whose memory has only short contiguous runs. |
 | `mmap` | Maps the uncached BAR page that holds the queue's two doorbells. **The page also contains adjacent queues' doorbells.** |
 | Owner exit or `target_ctl stop INDEX` | Revokes the doorbell mappings, disables the controller, then unpins every range. A revoked mapping raises `SIGBUS` on access. |
 
@@ -68,10 +68,11 @@ Queue and payload memory come from the initiator and never from DRAM allocated b
 
 ### What to verify first
 
-The CUDA initiator has run on an RTX 4080 with NVIDIA's proprietary driver, which needed host payload, host queues and relayed doorbells. The HIP initiator has been compile-tested only. On the first run on new hardware, check these in order:
+The CUDA initiator has run on an RTX 4080 with NVIDIA's proprietary driver, which needed host payload, host queues and relayed doorbells. The HIP initiator has run on a Radeon AI PRO R9700 with queues in uncached GPU memory, host payload and relayed doorbells; [FINDINGS.md](../FINDINGS.md) records what that took. On the first run on new hardware, check these in order:
 
 1. **Memory export (CUDA).** `register_buffer` or `open_link` failing with `ENOTSUP` means the GPU or driver cannot export DMA-BUFs. Set `MFLASHKV_PAYLOAD=host` and `MFLASHKV_QUEUE_MEMORY=host` to keep both in pinned host memory.
 2. **Doorbells.** CUDA writes the registers from the GPU by default; `MFLASHKV_DOORBELL=relay` moves that to a host thread and isolates doorbell problems. HIP uses the host thread by default; `MFLASHKV_DOORBELL=direct` asks the HIP runtime for the direct path and is expected to fail with `ENOTSUP`.
 3. **Completion visibility.** The GPU polls CQ entries that the SSD writes by DMA while the kernel runs. If reads time out with `IoCode` 3 although the SSD completed them, the GPU is reading stale data. Try `MFLASHKV_QUEUE_MEMORY=host`, which places the queues in pinned host memory.
-4. **Command visibility.** The SSD must see the GPU's SQ stores before the doorbell arrives. A controller that reports invalid opcodes, or times out on the first command, points here; the host queue option applies as well.
-5. **Queue contiguity.** `EXDEV` from `open_link` means the 2 MiB queue allocation was fragmented in the SSD's address space. Host queues use a huge page when one is reserved.
+4. **Command visibility.** The SSD must see the GPU's SQ stores before the doorbell arrives. A controller that reports invalid opcodes or status 0x0B (Invalid Namespace or Format, the answer to an all-zero command), or times out on the first command, points here. On NVIDIA the host queue option applies. On Radeon it does not help: the HIP backend allocates the queue from uncached GPU memory for this reason, and host queues fail there.
+5. **Queue contiguity.** `EXDEV` from `open_link` means the queue allocation was fragmented in the SSD's address space. Host queues use a huge page when one is reserved. The HIP backend places the queues on contiguous runs and asks the module for a shallower queue, down to 64 entries, when the runs are short; `MFLASHKV_DEBUG=1` prints the depth it got.
+6. **A CPU-only check.** `make probe` builds `build/test/local_host_probe`, which reads, writes and compares one block with no GPU involved. If it passes and the GPU examples fail, the drive and the module are not the problem.

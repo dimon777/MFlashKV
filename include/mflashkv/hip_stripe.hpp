@@ -21,6 +21,7 @@ struct StripeOptions {
     DoorbellPath doorbell = DoorbellPath::Relay;
     uint32_t relay_idle_us = 50;
     uint32_t max_polls = 50000000;
+    bool fua = true; // as ContextOptions::fua
 };
 struct Stripe {
     StripeState* state = nullptr;
@@ -35,6 +36,7 @@ struct Stripe {
 struct StripeBuffer {
     Stripe* stripe = nullptr;
     BufferView view{};
+    uint8_t* host = nullptr; // allocate_stripe_host_buffer: the pages in this process
     StripeBuffer() = default;
     StripeBuffer(const StripeBuffer&) = delete;
     StripeBuffer& operator=(const StripeBuffer&) = delete;
@@ -48,9 +50,10 @@ struct StripeBatch {
 // Host calls on one stripe follow the rules of the context calls in
 // hip.hpp. The stripe owns every listed controller until close_stripe.
 [[nodiscard]] int open_stripe(const StripeOptions&, Stripe*);
-// As register_buffer, for all drives at once. It uses one of the 64
-// registrations of every drive.
+// As register_buffer and allocate_host_buffer, for all drives at once. Each
+// uses one of the 64 registrations of every drive.
 [[nodiscard]] int register_stripe_buffer(Stripe*, void* gpu_address, size_t bytes, StripeBuffer*);
+[[nodiscard]] int allocate_stripe_host_buffer(Stripe*, size_t bytes, StripeBuffer*);
 [[nodiscard]] int unregister_stripe_buffer(StripeBuffer*);
 // Stops every controller. Reload the target module before opening again.
 [[nodiscard]] int close_stripe(Stripe*);

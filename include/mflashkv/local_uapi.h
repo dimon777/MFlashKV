@@ -5,7 +5,7 @@
  * queues and payload pages; the SSD reaches it by DMA-BUF. The initiator
  * process maps the queue's doorbell page and owns the controller until its
  * file closes. Every capability here requires CAP_SYS_RAWIO. */
-#define MFLASHKV_LOCAL_ABI 1
+#define MFLASHKV_LOCAL_ABI 2
 #define MFLASHKV_LOCAL_MAPS 64
 /* One registration: at most 64 GiB of 4 KiB pages. */
 #define MFLASHKV_LOCAL_MAX_PAGES (1U << 24)
@@ -23,10 +23,12 @@ struct mflashkv_local_map {
 };
 /* Create NVMe queue pair `qid` in a mapped range. The SQ needs depth * 64
  * bytes and the CQ depth * 16 bytes, each page aligned and contiguous in the
- * SSD's DMA address space. The caller zeroes both before this call. */
+ * SSD's DMA address space. The caller zeroes both before this call.
+ * max_depth, if not zero, is a power of two from 2 up: the queue is no deeper
+ * than that, for a caller whose memory has no longer contiguous run. */
 struct mflashkv_local_queue {
     __u32 index, qid;
-    __u32 handle, reserved;
+    __u32 handle, max_depth;
     __u64 sq_offset, cq_offset; /* byte offsets within the mapped range */
     /* out */
     __u32 abi, depth, nsid, lba_bytes, db_stride;

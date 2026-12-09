@@ -121,6 +121,7 @@ template <class Add> int add_buffer(Stripe* stripe, StripeBuffer* out, Add add) 
     out->stripe = stripe;
     out->view = s->buffers[slot][0].view;
     out->view.lkey = slot + 1;
+    out->host = s->buffers[slot][0].host;
     return 0;
 }
 bool valid_batch(const Stripe* stripe, const StripeBatch& b) {
@@ -153,6 +154,7 @@ int open_stripe(const StripeOptions& options, Stripe* out) {
         context.doorbell = options.doorbell;
         context.relay_idle_us = options.relay_idle_us;
         context.max_polls = options.max_polls;
+        context.fua = options.fua;
         rc = create_context(context, &s->contexts[d]);
         LinkOptions link;
         link.qid = options.qid;
@@ -178,6 +180,16 @@ int register_stripe_buffer(Stripe* stripe, void* address, size_t bytes, StripeBu
     });
 }
 
+int allocate_stripe_host_buffer(Stripe* stripe, size_t bytes, StripeBuffer* out) {
+    IoBuffer* first = nullptr;
+    return add_buffer(stripe, out, [&](uint32_t d, IoBuffer* buffer) {
+        if (d)
+            return share_host_buffer(stripe->state->contexts[d], *first, buffer);
+        first = buffer;
+        return allocate_host_buffer(stripe->state->contexts[0], bytes, buffer);
+    });
+}
+
 int unregister_stripe_buffer(StripeBuffer* buffer) {
     if (!buffer || !buffer->stripe || !buffer->stripe->state || !buffer->view.lkey ||
         buffer->view.lkey > kMaxBuffers || !buffer->stripe->state->used[buffer->view.lkey - 1])
@@ -186,6 +198,7 @@ int unregister_stripe_buffer(StripeBuffer* buffer) {
         return rc;
     buffer->stripe = nullptr;
     buffer->view = {};
+    buffer->host = nullptr;
     return 0;
 }
 
@@ -195,9 +208,10 @@ int close_stripe(Stripe* stripe) {
     auto* s = stripe->state;
     if (!s)
         return 0;
-    // Each close waits for device work before it stops its controller.
-    for (auto& context : s->contexts)
-        if (int rc = close_context(&context))
+    // Each close waits for device work before it stops its controller. Drive
+    // 0 owns the shared host buffers and goes last.
+    for (uint32_t d = kMaxDrives; d-- > 0;)
+        if (int rc = close_context(&s->contexts[d]))
             return rc;
     (void)hipFree(s->map.items);
     (void)hipFree(s->map.results);

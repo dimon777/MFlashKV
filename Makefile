@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help cuda cuda-local hip ascend ascend950 all examples target target-hbm test clean
+.PHONY: help cuda cuda-local hip ascend ascend950 all examples target target-hbm test probe clean
 
 help:
 	@echo "make cuda                      Build the CUDA library and read/write examples"
@@ -10,6 +10,7 @@ help:
 	@echo "make target TRANSPORT=urma     Build the SSD target for Ascend"
 	@echo "make target TRANSPORT=local    Build the SSD target for a GPU on the same host"
 	@echo "make test                      Run the same-host protocol and the KV block cache tests"
+	@echo "make probe                     Build the CPU-only probe of the same-host SSD target"
 	@echo "make target-hbm                Build the CUDA HBM target and owner"
 
 cuda cuda-local hip ascend:
@@ -31,5 +32,8 @@ test:
 	build/test/local_protocol_test
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Iinclude tests/kvcache_test.cc -pthread -o build/test/kvcache_test
 	build/test/kvcache_test
+probe:
+	mkdir -p build/test
+	$(CXX) -std=c++20 -O2 -Wall -Wextra -Iinclude tests/local_host_probe.cc -pthread -o build/test/local_host_probe
 clean:
 	rm -rf build

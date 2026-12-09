@@ -21,6 +21,7 @@ struct StripeOptions {
     DoorbellPath doorbell = DoorbellPath::Direct;
     uint32_t relay_idle_us = 50;
     uint32_t max_polls = 50000000;
+    bool fua = true; // as ContextOptions::fua
 };
 struct Stripe {
     StripeState* state = nullptr;

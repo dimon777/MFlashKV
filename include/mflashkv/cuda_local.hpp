@@ -34,6 +34,9 @@ struct ContextOptions {
     uint32_t relay_idle_us = 50;
     // Stale NVMe CQ polls allowed per wave before the link faults.
     uint32_t max_polls = 50000000;
+    // Writes carry Force Unit Access: the SSD completes one only when the block
+    // is on its media. Without it the SSD may hold the block in its write cache.
+    bool fua = true;
 };
 struct LinkOptions {
     uint32_t qid = 1;

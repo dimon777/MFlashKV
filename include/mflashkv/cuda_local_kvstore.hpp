@@ -18,7 +18,8 @@ class StripeStore final : public kvcache::Store {
     ~StripeStore() override;
 
     // Takes the listed SSDs. options.capacity is the most 4 KiB blocks in one
-    // GPU batch; zero selects 8192.
+    // GPU batch; zero selects 8192. options.fua is ignored: a cache's blocks
+    // need not survive a power loss, so writes go without Force Unit Access.
     [[nodiscard]] int open(StripeOptions options);
     // Stops the SSDs and releases the slots. Reload the target module before
     // opening again.

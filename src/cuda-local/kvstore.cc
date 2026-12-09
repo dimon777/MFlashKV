@@ -50,6 +50,7 @@ int StripeStore::open(StripeOptions options) {
         options.capacity = kDefaultCapacity;
     if (options.capacity < block_bytes_ / kBlockBytes)
         return -EINVAL;
+    options.fua = false;
     auto* s = new (std::nothrow) State;
     if (!s)
         return -ENOMEM;
