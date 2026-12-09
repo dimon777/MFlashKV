@@ -5,7 +5,9 @@
 // The KV block cache's store on same-host SSDs: block `id` is the logical
 // 4 KiB blocks id * pages .. id * pages + pages - 1 of a stripe, where pages
 // is block_bytes / 4096. The cache's slots are pinned host pages that the
-// SSDs read into and write from directly, on commands the GPU issues.
+// SSDs read into and write from directly, on commands the GPU issues. On a
+// single drive a block travels in one NVMe command where the drive takes that
+// many pages; otherwise in the largest commands it takes.
 //
 // A block that was never written reads as whatever the SSD holds there.
 namespace mflashkv::hip {

@@ -26,6 +26,9 @@ struct IoRequest {
     uint64_t block_id = 0;                  // relative 4 KiB block within this link's range
     MFLASHKV_GM uint8_t* address = nullptr; // absolute local device address of one 4 KiB page
     uint32_t lkey = 0;                      // CUDA local registration key; unused by Ascend UDMA
+    // Same-host links only: the request covers this many consecutive blocks
+    // and pages, in one NVMe command. Zero means one. At most IoLink::max_pages.
+    uint32_t pages = 0;
 };
 struct RequestView {
     MFLASHKV_GM const IoRequest* items = nullptr;

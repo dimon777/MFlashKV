@@ -127,7 +127,14 @@ int StripeStore::run(const uint64_t* ids, const uint8_t* const* pages, uint32_t 
     if (int rc = status(cudaSetDevice(s->gpu)))
         return rc;
     const uint32_t per_block = block_bytes_ / kBlockBytes;
-    const uint32_t blocks_per_batch = s->capacity / per_block;
+    // Pages per NVMe command: the whole block where the stripe takes that many,
+    // else the largest part of it. Fewer, larger commands measured faster than
+    // many small ones for reads of every size.
+    uint32_t span = 1;
+    while (span * 2 <= s->stripe.max_pages && per_block % (span * 2) == 0)
+        span *= 2;
+    const uint32_t per_request = per_block / span;
+    const uint32_t blocks_per_batch = s->capacity / per_request;
     const uint64_t limit = blocks();
     const StripeBatch batch{{s->d_requests, s->d_count, s->capacity}, s->d_results};
     for (uint32_t done = 0; done < n;) {
@@ -144,8 +151,8 @@ int StripeStore::run(const uint64_t* ids, const uint8_t* const* pages, uint32_t 
             if (!arena)
                 return -EFAULT;
             uint8_t* address = arena->view.address + (pages[i] - arena->host);
-            for (uint32_t k = 0; k < per_block; ++k)
-                s->requests[count++] = {ids[i] * per_block + k, address + size_t(k) * kBlockBytes, arena->view.lkey};
+            for (uint32_t k = 0; k < per_block; k += span)
+                s->requests[count++] = {ids[i] * per_block + k, address + size_t(k) * kBlockBytes, arena->view.lkey, span};
         }
         if (int rc = status(cudaMemcpyAsync(s->d_requests, s->requests.data(), count * sizeof(IoRequest),
                                             cudaMemcpyHostToDevice, s->stream)))

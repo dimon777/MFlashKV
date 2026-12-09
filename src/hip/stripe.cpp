@@ -171,6 +171,7 @@ int open_stripe(const StripeOptions& options, Stripe* out) {
     }
     out->drives = s->drives;
     out->block_count = s->map.block_count;
+    out->max_pages = s->drives == 1 ? s->links[0].max_pages : 1;
     return 0;
 }
 
@@ -222,6 +223,7 @@ int close_stripe(Stripe* stripe) {
     delete s;
     stripe->state = nullptr;
     stripe->drives = 0;
+    stripe->max_pages = 1;
     stripe->block_count = 0;
     return 0;
 }

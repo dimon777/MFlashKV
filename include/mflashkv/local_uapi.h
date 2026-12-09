@@ -33,8 +33,9 @@ struct mflashkv_local_queue {
     /* out */
     __u32 abi, depth, nsid, lba_bytes, db_stride;
     /* Offsets of the two 32-bit doorbells in the mmap()ed page. The page
-     * also holds adjacent queues' doorbells. */
-    __u32 sq_doorbell, cq_doorbell, reserved2;
+     * also holds adjacent queues' doorbells. max_pages is the most 4 KiB
+     * pages the controller takes in one command, at most 1024. */
+    __u32 sq_doorbell, cq_doorbell, max_pages;
     __u64 ns_blocks;
     __u64 doorbell_mmap; /* mmap offset of the 4 KiB doorbell page */
 };

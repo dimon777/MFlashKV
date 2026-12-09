@@ -27,6 +27,10 @@ struct LinkResources {
     void* doorbells = MAP_FAILED; // the SSD's doorbell page
     bool doorbells_registered = false;
     local::DeviceLink* device = nullptr;
+    // The SSD's address of each page of the queue allocation, and the device
+    // copy of the part that holds the PRP lists.
+    std::vector<uint64_t> dma;
+    uint64_t* d_list_dma = nullptr;
 };
 
 template <class T> cudaError_t device_alloc(T** out, size_t bytes) {
@@ -84,7 +88,7 @@ int map_device_range(IoContext* c, void* address, size_t bytes, std::vector<uint
 }
 
 int allocate_queue(IoContext* c, LinkResources& l, uint32_t* handle) {
-    std::vector<uint64_t> dma;
+    auto& dma = l.dma;
     if (c->options.queue_memory == QueueMemory::Device) {
         if (int rc = status(cudaMalloc(&l.queue, kQueueBytes)))
             return rc;
@@ -110,6 +114,8 @@ void release_link(LinkResources& l) {
         munmap(l.doorbells, kBlockBytes);
     if (l.device)
         (void)cudaFree(l.device);
+    if (l.d_list_dma)
+        (void)cudaFree(l.d_list_dma);
     if (l.queue_registered)
         (void)cudaHostUnregister(l.host.address);
     else if (l.queue && !l.host.address)
@@ -327,6 +333,20 @@ int open_link(IoContext* c, const LinkOptions& options, IoLink* out) {
     image.sq = reinterpret_cast<nvme::Command*>(static_cast<char*>(l.queue) + kSqOffset);
     image.cq = reinterpret_cast<const volatile nvme::Completion*>(static_cast<char*>(l.queue) + kCqOffset);
     image.buffers = c->d_buffers;
+    // One command per request of several pages, where the controller takes
+    // them: the pages after the two queues hold one PRP list per SQ slot.
+    const size_t list_first = (kCqOffset + size_t(kMaxDepth) * sizeof(nvme::Completion)) / kBlockBytes;
+    const uint32_t max_pages = r.max_pages < local::kPrpEntries ? r.max_pages : local::kPrpEntries;
+    if (max_pages > 1 && list_first + r.depth <= l.dma.size()) {
+        const size_t bytes = r.depth * sizeof(uint64_t);
+        if (int rc = status(device_alloc(&l.d_list_dma, bytes)))
+            return rc;
+        if (int rc = status(cudaMemcpy(l.d_list_dma, l.dma.data() + list_first, bytes, cudaMemcpyHostToDevice)))
+            return rc;
+        image.prp_lists = reinterpret_cast<uint64_t*>(static_cast<char*>(l.queue) + list_first * kBlockBytes);
+        image.prp_dma = l.d_list_dma;
+        image.max_pages = max_pages;
+    }
     if (int rc = status(device_alloc(&l.device, sizeof(image))))
         return rc;
     if (int rc = status(cudaMemcpy(l.device, &image, sizeof(image), cudaMemcpyHostToDevice)))
@@ -336,6 +356,7 @@ int open_link(IoContext* c, const LinkOptions& options, IoLink* out) {
     out->qid = r.qid;
     out->depth = r.depth;
     out->lba_bytes = r.lba_bytes;
+    out->max_pages = image.max_pages;
     out->first_block = image.first_block;
     out->block_count = image.block_count;
     return 0;

@@ -64,16 +64,23 @@ struct Ssd {
             for (const auto& c : commands) {
                 uint16_t status = 0;
                 const uint64_t block = c.slba / (kBlockBytes / 512);
-                if (c.nsid != 1 || c.nlb != kBlockBytes / 512 - 1 || block >= kDiskBlocks)
+                const uint32_t sectors = uint32_t(c.nlb) + 1, pages = sectors / (kBlockBytes / 512);
+                if (c.nsid != 1 || sectors % (kBlockBytes / 512) || block >= kDiskBlocks || pages > kDiskBlocks - block)
                     status = 0x80; // LBA out of range
-                else if (block == fail_block)
+                else if (fail_block >= block && fail_block < block + pages)
                     status = 0x281; // media error, unrecovered read
-                else if (c.opcode == nvme::kRead)
-                    std::memcpy(reinterpret_cast<void*>(c.prp1), &disk[block * kBlockBytes], kBlockBytes);
-                else if (c.opcode == nvme::kWrite)
-                    std::memcpy(&disk[block * kBlockBytes], reinterpret_cast<void*>(c.prp1), kBlockBytes);
-                else
+                else if (c.opcode != nvme::kRead && c.opcode != nvme::kWrite)
                     status = 0x01;
+                else
+                    for (uint32_t k = 0; k < pages; ++k) {
+                        // PRP: the first page, then the second page or a list of the rest.
+                        const uint64_t page = !k ? c.prp1 : pages == 2 ? c.prp2 : reinterpret_cast<const uint64_t*>(c.prp2)[k - 1];
+                        uint8_t* stored = &disk[(block + k) * kBlockBytes];
+                        if (c.opcode == nvme::kRead)
+                            std::memcpy(reinterpret_cast<void*>(page), stored, kBlockBytes);
+                        else
+                            std::memcpy(stored, reinterpret_cast<void*>(page), kBlockBytes);
+                    }
                 nvme::Completion e{};
                 e.sq_head = uint16_t(sq_head);
                 e.sq_id = 1;
@@ -98,6 +105,8 @@ struct Rig {
     BufferEntry buffers[kMaxBuffers]{};
     std::vector<uint8_t> payload;
     std::vector<uint64_t> dma;
+    // One PRP list page per SQ slot; the simulated SSD's addresses are host pointers.
+    std::vector<uint64_t> prp_lists, prp_dma;
     std::vector<IoRequest> requests;
     std::vector<IoStatus> results;
     uint32_t count = 0;
@@ -122,6 +131,12 @@ struct Rig {
         link.sq_doorbell = reinterpret_cast<volatile uint32_t*>(&ssd.sq_doorbell);
         link.cq_doorbell = reinterpret_cast<volatile uint32_t*>(&ssd.cq_doorbell);
         link.buffers = buffers;
+        prp_lists.resize(size_t(depth) * kPrpEntries);
+        for (uint32_t slot = 0; slot < depth; ++slot)
+            prp_dma.push_back(reinterpret_cast<uintptr_t>(prp_lists.data() + size_t(slot) * kPrpEntries));
+        link.prp_lists = prp_lists.data();
+        link.prp_dma = prp_dma.data();
+        link.max_pages = 64;
         requests.resize(pages);
         results.resize(pages);
         batch = {&link, {requests.data(), &count, pages}, results.data()};
@@ -190,6 +205,71 @@ void test_write_then_read() {
     rig.count = 0;
     rig.run(Operation::Read);
     REQUIRE(rig.link.statistics.batches == 2);
+}
+
+// Requests of 1, 2, 3 and 16 pages in one batch, over several waves and queue wraps.
+void test_multi_page(uint32_t depth, uint32_t lanes, bool reverse) {
+    const uint32_t sizes[] = {16, 1, 2, 3, 16, 5};
+    const uint32_t n = 2 * depth + 9;
+    uint32_t pages = 0;
+    for (uint32_t i = 0; i < n; ++i)
+        pages += sizes[i % 6];
+    Rig rig(depth, pages, lanes);
+    rig.ssd.reverse = reverse;
+    std::vector<uint32_t> first(n);
+    for (int round = 0; round < 3; ++round) {
+        // Write blocks [100, 100 + pages) from the payload, then read them back shuffled.
+        for (int pass = 0; pass < 2; ++pass) {
+            uint32_t page = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t j = pass ? n - 1 - i : i; // the request order differs between the passes
+                first[j] = page;
+                page += sizes[j % 6];
+            }
+            // Request j covers the same disk blocks in both passes and different payload pages.
+            uint32_t block = 100;
+            for (uint32_t j = 0; j < n; ++j) {
+                rig.request(j, block, first[j]);
+                rig.requests[j].pages = sizes[j % 6] == 1 && (j & 1) ? 0 : sizes[j % 6]; // zero means one
+                block += sizes[j % 6];
+            }
+            rig.count = n;
+            if (!pass) {
+                for (size_t b = 0; b < size_t(pages) * kBlockBytes; ++b)
+                    rig.base[b] = uint8_t(b * 13 + b / kBlockBytes + round);
+                rig.run(Operation::Write);
+                for (uint32_t i = 0; i < n; ++i)
+                    REQUIRE(rig.results[i].code == IoCode::Success);
+                REQUIRE(!std::memcmp(rig.base, rig.disk(100), size_t(pages) * kBlockBytes));
+            } else {
+                std::memset(rig.base, 0, size_t(pages) * kBlockBytes);
+                rig.run(Operation::Read);
+                block = 100;
+                for (uint32_t j = 0; j < n; ++j) {
+                    REQUIRE(rig.results[j].code == IoCode::Success);
+                    REQUIRE(!std::memcmp(rig.base + size_t(first[j]) * kBlockBytes, rig.disk(block),
+                                         size_t(sizes[j % 6]) * kBlockBytes));
+                    block += sizes[j % 6];
+                }
+            }
+        }
+    }
+    REQUIRE(!rig.link.fault && rig.link.statistics.nvme_submitted == 6ull * n);
+
+    // Rejected: more pages than the link allows, past the buffer, past the link's range.
+    const auto rejected = [&](IoRequest r) {
+        const uint64_t before = rig.link.statistics.nvme_submitted;
+        rig.requests[0] = r;
+        rig.count = 1;
+        rig.run(Operation::Read);
+        REQUIRE(rig.results[0].code == IoCode::NotCompleted && rig.link.statistics.nvme_submitted == before);
+    };
+    rejected({0, rig.base, 3, 65});
+    rejected({0, rig.base + size_t(pages - 3) * kBlockBytes, 3, 4});
+    rejected({rig.link.block_count - 3, rig.base, 3, 4});
+    rig.link.max_pages = 1;
+    rejected({0, rig.base, 3, 2});
+    REQUIRE(!rig.link.fault);
 }
 
 void test_rejections() {
@@ -405,6 +485,10 @@ void test_stripe(uint32_t drives, uint32_t lanes) {
 } // namespace
 
 int main() {
+    for (uint32_t depth : {64u, 256u})
+        for (uint32_t lanes : {1u, 5u, 64u})
+            for (bool reverse : {false, true})
+                test_multi_page(depth, lanes, reverse);
     for (uint32_t depth : {256u, 2048u})
         for (uint32_t lanes : {1u, 5u, 32u})
             for (bool reverse : {false, true})

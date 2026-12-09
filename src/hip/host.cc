@@ -30,6 +30,11 @@ struct LinkResources {
     // contiguous for the SSD.
     uint64_t sq_offset = 0, cq_offset = 0;
     uint32_t max_depth = 0; // the deepest queue those runs hold
+    // PRP lists: max_depth pages of the allocation, one per SQ slot, and the
+    // SSD's address of each. No lists when list_dma is empty.
+    uint64_t list_offset = 0;
+    std::vector<uint64_t> list_dma;
+    uint64_t* d_list_dma = nullptr;
     void* spare = nullptr;  // a first allocation that was too fragmented
     void* doorbells = MAP_FAILED; // the SSD's doorbell page
     bool doorbells_registered = false;
@@ -181,13 +186,29 @@ size_t find_run(const std::vector<uint64_t>& dma, size_t from, size_t bytes, uin
 // The memory behind a GPU allocation is not contiguous for the SSD in general,
 // so the queues go where it happens to be, for the deepest queue that fits.
 // A queue of kMinDepth needs one page each and always fits.
+// The lists need no contiguity for the SSD, only `depth` pages in a row for
+// the GPU that the queues do not use: before the SQ, between the two, or
+// after the CQ.
 int place_queues(const std::vector<uint64_t>& dma, LinkResources& l) {
     for (uint32_t depth = kMaxDepth; depth >= kMinDepth; depth /= 2) {
-        const size_t next = find_run(dma, 0, depth * sizeof(nvme::Command), &l.sq_offset);
-        if (next && find_run(dma, next, depth * sizeof(nvme::Completion), &l.cq_offset)) {
-            l.max_depth = depth;
-            return 0;
-        }
+        const size_t sq_end = find_run(dma, 0, depth * sizeof(nvme::Command), &l.sq_offset);
+        const size_t cq_end = sq_end ? find_run(dma, sq_end, depth * sizeof(nvme::Completion), &l.cq_offset) : 0;
+        if (!cq_end)
+            continue;
+        const size_t sq_first = l.sq_offset / kBlockBytes, cq_first = l.cq_offset / kBlockBytes;
+        size_t first = dma.size();
+        if (sq_first >= depth)
+            first = 0;
+        else if (cq_first - sq_end >= depth)
+            first = sq_end;
+        else if (dma.size() - cq_end >= depth)
+            first = cq_end;
+        if (first == dma.size())
+            continue;
+        l.max_depth = depth;
+        l.list_offset = first * kBlockBytes;
+        l.list_dma.assign(dma.begin() + first, dma.begin() + first + depth);
+        return 0;
     }
     return -EXDEV;
 }
@@ -227,6 +248,8 @@ int allocate_queue(IoContext* c, LinkResources& l, uint32_t* handle) {
     l.sq_offset = large.sq_offset;
     l.cq_offset = large.cq_offset;
     l.max_depth = large.max_depth;
+    l.list_offset = large.list_offset;
+    l.list_dma = std::move(large.list_dma);
     *handle = large_handle;
     return 0;
 }
@@ -238,6 +261,8 @@ void release_link(LinkResources& l) {
         munmap(l.doorbells, kBlockBytes);
     if (l.device)
         (void)hipFree(l.device);
+    if (l.d_list_dma)
+        (void)hipFree(l.d_list_dma);
     if (l.queue_registered)
         (void)hipHostUnregister(l.host.address);
     else if (l.queue_pool)
@@ -499,6 +524,18 @@ int open_link(IoContext* c, const LinkOptions& options, IoLink* out) {
     image.sq = reinterpret_cast<nvme::Command*>(static_cast<char*>(l.queue) + l.sq_offset);
     image.cq = reinterpret_cast<const volatile nvme::Completion*>(static_cast<char*>(l.queue) + l.cq_offset);
     image.buffers = c->d_buffers;
+    // One command per request of several pages, where the controller takes them.
+    const uint32_t max_pages = r.max_pages < local::kPrpEntries ? r.max_pages : local::kPrpEntries;
+    if (max_pages > 1 && l.list_dma.size() >= r.depth) {
+        const size_t bytes = r.depth * sizeof(uint64_t);
+        if (int rc = hip_status(device_alloc(&l.d_list_dma, bytes)))
+            return rc;
+        if (int rc = hip_status(hipMemcpy(l.d_list_dma, l.list_dma.data(), bytes, hipMemcpyHostToDevice)))
+            return rc;
+        image.prp_lists = reinterpret_cast<uint64_t*>(static_cast<char*>(l.queue) + l.list_offset);
+        image.prp_dma = l.d_list_dma;
+        image.max_pages = max_pages;
+    }
     if (int rc = hip_status(device_alloc(&l.device, sizeof(image))))
         return rc;
     if (int rc = hip_status(hipMemcpy(l.device, &image, sizeof(image), hipMemcpyHostToDevice)))
@@ -508,6 +545,10 @@ int open_link(IoContext* c, const LinkOptions& options, IoLink* out) {
     out->qid = r.qid;
     out->depth = r.depth;
     out->lba_bytes = r.lba_bytes;
+    out->max_pages = image.max_pages;
+    if (const char* debug = std::getenv("MFLASHKV_DEBUG"); debug && *debug == '1')
+        std::fprintf(stderr, "mflashkv: queue depth %u, one command carries up to %u pages (the controller takes %u)\n",
+                     r.depth, image.max_pages, r.max_pages);
     out->first_block = image.first_block;
     out->block_count = image.block_count;
     return 0;

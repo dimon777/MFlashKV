@@ -58,7 +58,7 @@ The initiator process drives the module through `/dev/mflashkv_target` and needs
 | Step | Behavior |
 |---|---|
 | `MFLASHKV_LOCAL_MAP` | Attaches a DMA-BUF range to the SSD, pins it and returns one SSD DMA address per 4 KiB page. A controller holds up to 64 ranges. The first call makes the calling file the controller's owner. |
-| `MFLASHKV_LOCAL_QUEUE` | Creates one NVMe queue pair inside a mapped range. The SQ and CQ must each be contiguous in the SSD's address space; a fragmented range fails with `EXDEV`. The caller zeroes the queue memory first. `max_depth`, a power of two, makes the queue shallower than the module's depth for a caller whose memory has only short contiguous runs. |
+| `MFLASHKV_LOCAL_QUEUE` | Creates one NVMe queue pair inside a mapped range. The SQ and CQ must each be contiguous in the SSD's address space; a fragmented range fails with `EXDEV`. The caller zeroes the queue memory first. `max_depth`, a power of two, makes the queue shallower than the module's depth for a caller whose memory has only short contiguous runs. The call returns `max_pages`, the most 4 KiB pages the controller takes in one command. |
 | `mmap` | Maps the uncached BAR page that holds the queue's two doorbells. **The page also contains adjacent queues' doorbells.** |
 | Owner exit or `target_ctl stop INDEX` | Revokes the doorbell mappings, disables the controller, then unpins every range. A revoked mapping raises `SIGBUS` on access. |
 

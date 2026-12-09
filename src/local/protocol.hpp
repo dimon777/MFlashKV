@@ -30,16 +30,20 @@ MFLASHKV_LOCAL_FN inline void set_status(IoStatus& s, IoCode code, uint16_t raw 
     s.nvme_sc = uint8_t(raw >> 1);
     s.reserved = 0;
 }
-MFLASHKV_LOCAL_FN inline bool translate(const DeviceLink* q, const IoRequest& r, uint64_t& dma) {
+// The SSD's addresses of the request's pages, or null for an invalid request.
+MFLASHKV_LOCAL_FN inline const uint64_t* translate(const DeviceLink* q, const IoRequest& r, uint32_t pages) {
     if (!r.lkey || r.lkey > kMaxBuffers)
-        return false;
+        return nullptr;
     const BufferEntry& b = q->buffers[r.lkey - 1];
     // An address below the base wraps to a page number beyond the range.
     const uint64_t offset = uint64_t(reinterpret_cast<uintptr_t>(r.address)) - b.base;
-    if ((offset & (kBlockBytes - 1)) || offset / kBlockBytes >= b.pages)
-        return false;
-    dma = b.dma[offset / kBlockBytes];
-    return dma != 0;
+    const uint64_t first = offset / kBlockBytes;
+    if ((offset & (kBlockBytes - 1)) || first >= b.pages || pages > b.pages - first)
+        return nullptr;
+    for (uint32_t k = 0; k < pages; ++k)
+        if (!b.dma[first + k])
+            return nullptr;
+    return b.dma + first;
 }
 // Each lane writes its share of the wave into free SQ entries. Nothing is
 // visible to the SSD until publish. Returns false for an invalid request.
@@ -49,17 +53,29 @@ MFLASHKV_LOCAL_FN inline bool fill(DeviceLink* q, Lane L, Operation op, const Io
     const uint8_t opcode = op == Operation::Write ? nvme::kWrite : nvme::kRead;
     bool valid = true;
     for (uint32_t i = L.rank; i < n; i += L.size) {
-        uint64_t dma = 0;
-        if (req[i].block_id >= q->block_count || !translate(q, req[i], dma)) {
+        const uint32_t pages = req[i].pages ? req[i].pages : 1;
+        const uint64_t* dma = nullptr;
+        if (pages > q->max_pages || req[i].block_id >= q->block_count || pages > q->block_count - req[i].block_id ||
+            !(dma = translate(q, req[i], pages))) {
             valid = false;
             continue;
         }
+        const uint32_t slot = (q->tail + i) % q->depth;
         nvme::Command cmd{};
-        nvme::fill_rw(cmd, opcode, nvme::advance_cid(q->next_cid, i), q->nsid, dma,
+        nvme::fill_rw(cmd, opcode, nvme::advance_cid(q->next_cid, i), q->nsid, dma[0],
                       q->first_block + req[i].block_id, lbas);
+        cmd.nlb = uint16_t(pages * lbas - 1);
+        if (pages == 2) {
+            cmd.prp2 = dma[1];
+        } else if (pages > 2) {
+            uint64_t* list = q->prp_lists + size_t(slot) * kPrpEntries;
+            for (uint32_t k = 1; k < pages; ++k)
+                list[k - 1] = dma[k];
+            cmd.prp2 = q->prp_dma[slot];
+        }
         if (!q->fua)
             cmd.control = 0;
-        q->sq[(q->tail + i) % q->depth] = cmd;
+        q->sq[slot] = cmd;
         set_status(results[i], IoCode::Pending);
     }
     return valid;

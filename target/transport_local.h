@@ -172,7 +172,7 @@ static long local_queue_ioctl(struct file *owner,unsigned long arg)
     t->state=MFLASHKV_PREPARED;
     r.abi=MFLASHKV_LOCAL_ABI;r.depth=t->ep.depth;r.nsid=t->ep.nsid;
     r.lba_bytes=t->ep.lba_bytes;r.db_stride=t->ep.db_stride;r.ns_blocks=t->ep.ns_blocks;
-    r.sq_doorbell=offset_in_page(sqdb);r.cq_doorbell=r.sq_doorbell+t->ep.db_stride;r.reserved2=0;
+    r.sq_doorbell=offset_in_page(sqdb);r.cq_doorbell=r.sq_doorbell+t->ep.db_stride;r.max_pages=max_transfer_pages[r.index];
     r.doorbell_mmap=local_mmap_offset(r.index,r.qid);
     if(copy_to_user((void __user*)arg,&r,sizeof(r)))ret=-EFAULT;
 out:

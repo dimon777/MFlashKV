@@ -64,6 +64,7 @@ struct IoLink {
     IoContext* context = nullptr;
     IoLinkDevice* device = nullptr; // store in IoBatch::link
     uint32_t qid = 0, depth = 0, lba_bytes = 0;
+    uint32_t max_pages = 1; // most pages in one request, see IoRequest::pages
     uint64_t first_block = 0, block_count = 0;
     IoLink() = default;
     IoLink(const IoLink&) = delete;

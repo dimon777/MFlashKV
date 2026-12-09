@@ -53,8 +53,11 @@ MFLASHKV_LOCAL_FN inline void scatter(const StripeMap& m, uint32_t drive, const 
         const IoRequest r = in.items[i];
         if (r.block_id % m.drives != drive)
             continue;
-        items[j].block_id = r.block_id < m.block_count ? r.block_id / m.drives : UINT64_MAX;
+        // A request of several blocks stays whole only on a single drive.
+        const bool whole = r.pages <= 1 || m.drives == 1;
+        items[j].block_id = whole && r.block_id < m.block_count ? r.block_id / m.drives : UINT64_MAX;
         items[j].address = r.address;
+        items[j].pages = r.pages;
         items[j].lkey = r.lkey && r.lkey <= kMaxBuffers ? m.lkeys[size_t(drive) * kMaxBuffers + r.lkey - 1] : 0;
         origin[j] = i;
         ++j;

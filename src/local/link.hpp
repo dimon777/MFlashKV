@@ -7,6 +7,8 @@
 namespace mflashkv::local {
 inline constexpr uint32_t kMaxDepth = 2048;
 inline constexpr uint32_t kMaxBuffers = 64;
+// Entries of one PRP list page, and the most pages one command carries here.
+inline constexpr uint32_t kPrpEntries = 512;
 
 // One registered payload range. dma[i] is the SSD's address of page i.
 struct BufferEntry {
@@ -33,6 +35,12 @@ struct alignas(64) DeviceLink : IoLinkDevice {
     volatile uint32_t* sq_doorbell = nullptr;
     volatile uint32_t* cq_doorbell = nullptr;
     const BufferEntry* buffers = nullptr; // kMaxBuffers entries; lkey is index + 1
+    // Commands of more than two pages name the rest in a PRP list. SQ slot s
+    // owns page s of prp_lists, which the SSD reads at prp_dma[s]. Null when
+    // max_pages is at most 2.
+    uint64_t* prp_lists = nullptr;
+    const uint64_t* prp_dma = nullptr;
+    uint32_t max_pages = 1; // most pages in one request
 
     uint32_t tail = 0, head = 0, phase = 1;
     uint16_t next_cid = 0, base_cid = 0;

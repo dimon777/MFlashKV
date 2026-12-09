@@ -8,9 +8,9 @@ For how the design works see [DESIGN.md](DESIGN.md). For the model results befor
 
 - **The HIP backend works on a real GPU and SSD.** A Radeon GPU writes NVMe commands into a queue and the SSD moves each block to and from host pages. 100,000 blocks written and 102,400 read back at random were all correct.
 - **The llama.cpp pager works with its blocks on that SSD.** Its logits are bit-identical to the same run with blocks in memory, across 184,893 blocks read from the SSD.
-- **Three things had to change to get there:** the queue must be in uncached GPU memory, the queue must be placed where its memory is contiguous for the SSD, and cache writes must not force the drive to flush.
-- **The real MiniMax-M3 on 8 GPUs runs at the same speed with its blocks on the SSD as with them in memory**, 65 ms per token, but at 8,192 tokens it hardly reads the SSD, so this is not yet a test under read load.
-- **SSD reads inside llama.cpp are 4 to 5 times slower than on the RTX 4080 machine.** The queue there is only 64 to 128 entries deep because the process's GPU memory is scattered. This is the main open item.
+- **Four things had to change to get there:** the queue must be in uncached GPU memory, the queue must be placed where its memory is contiguous for the SSD, cache writes must not force the drive to flush, and a block must travel in one NVMe command instead of one per 4 KiB page.
+- **Under SSD read load the real MiniMax-M3 on 8 GPUs is close to the memory store on the prompt and behind it per token.** With VRAM caches too small for the context: 196 against 206 tok/s on the prompt, 122 against 89 ms per token. A block read from the SSD costs about 85 µs there, against 51 µs from memory.
+- **The VRAM cache size matters more than the SSD.** Doubling it from 512 to 1,024 blocks per GPU cut SSD reads by two thirds.
 
 ## Test setup
 
@@ -39,21 +39,22 @@ Root commands were run by hand; everything else was built and checked without ro
 
 ### Synthetic MiniMax-M3 (real shape) on one GPU
 
-8,192-token prompt in batches of 512, then single tokens. Blocks are 64 KiB.
+8,192-token prompt in batches of 512, then single tokens. Blocks are 64 KiB. Host cache 2,048 blocks, VRAM cache 4,096, window 2,048, unless the row says otherwise.
 
 | Run | Prompt | Per token | Blocks read from the store | Time reading |
 |---|---|---|---|---|
-| Memory store, host 2,048, VRAM 4,096, window 2,048 | 399 tok/s | 33.5 ms | 76,825 | not recorded |
-| SSD, host 2,048, VRAM 4,096, window 2,048 | 209 tok/s | 44.2 ms | 80,190 | 26.2 s |
-| SSD, host 512, no VRAM cache, window 2,048 | 147 tok/s | 1,057 ms | 452,644 | 128.3 s |
+| Memory store | 399 tok/s | 33.5 ms | 76,825 | not recorded |
+| SSD, one command per 4 KiB page, queue depth 64 | 209 tok/s | 44.2 ms | 80,190 | 26.2 s |
+| SSD, one command per block, queue depth 128 | 387 tok/s | 37.2 ms | 80,190 | 6.4 s |
+| SSD, one command per page, host 512, no VRAM cache | 147 tok/s | 1,057 ms | 452,644 | 128.3 s |
 
-Storing 15,048 blocks took 3.1 s. The queue was 64 deep in these runs, which were made before the larger retry allocation of finding 4 existed.
+Storing 15,048 blocks takes 2.2 to 3.1 s.
 
 ### Correctness through the SSD
 
 | Check | Result |
 |---|---|
-| Logits, SSD store against memory store, same settings | bit-identical (1,732,608 logits, 184,893 blocks read from the SSD) |
+| Logits, SSD store against memory store, same settings | bit-identical (1,732,608 logits, 184,893 blocks read from the SSD), with one command per page and again with one command per block |
 | Logits, paged against unpaged | NMSE 5.1e-4, the same for both stores |
 | Every row read checked against the K/V cache, 2,048 tokens | 24,514,560 rows match, but no block came back from the SSD in this run |
 
@@ -61,18 +62,30 @@ The row check as run is not an SSD test: at 2,048 tokens the host and VRAM cache
 
 ### Real MiniMax-M3 on 8 GPUs
 
-MiniMax-M3 Q3_K_M (192 GB) across all 8 GPUs, 8,192-token prompt of random tokens in batches of 512, then 100 single tokens. VRAM cache 4,096 blocks per GPU, window 2,048.
+MiniMax-M3 Q3_K_M (192 GB) across all 8 GPUs, 8,192-token prompt of random tokens in batches of 512, then 100 single tokens. Window 2,048. The run writes 14,592 blocks, which takes 2.1 to 3.2 s on the SSD.
 
-| Run | Prompt | Per token | Blocks read from the SSD | Time reading |
+**VRAM caches that hold the whole context** (4,096 blocks per GPU). The SSD is hardly read, so these show only that writing and evicting to it does no harm.
+
+| Run | Prompt | Per token | Blocks read from the store |
+|---|---|---|---|
+| Unpaged (the day before) | 316 tok/s | 48.4 ms | |
+| Memory store, host 32,768 (the day before) | 221 tok/s | 65.1 ms | none |
+| SSD, host 4,096 | 216 tok/s | 65.0 ms | 0 |
+| SSD, host 512 | 213 tok/s | 65.0 ms | 3,563 |
+
+**VRAM caches too small for the context**, host cache 512 blocks. This is the run under SSD read load.
+
+| Run | Prompt | Per token | Blocks read from the store | Time reading |
 |---|---|---|---|---|
-| Unpaged (the day before) | 316 tok/s | 48.4 ms | | |
-| Memory store, host 32,768 (the day before) | 221 tok/s | 65.1 ms | none | |
-| SSD, host 4,096 | 216 tok/s | 65.0 ms | 0 | 1.2 s |
-| SSD, host 512 | 213 tok/s | 65.0 ms | 3,563 | 2.1 s |
+| Memory store, VRAM 512 per GPU | 206 tok/s | 89.0 ms | 143,179 | 7.3 s |
+| SSD, one command per page, VRAM 512 | 129 tok/s | 248.8 ms | 143,179 | 45.9 s |
+| SSD, one command per block, VRAM 512 | 196 tok/s | 122.0 ms | 143,179 | 12.1 s |
+| SSD, one command per page, VRAM 1,024 | 180 tok/s | 81.8 ms | 45,731 | 10.6 s |
+| SSD, one command per block, VRAM 1,024 | 206 tok/s | 72.3 ms | 45,731 | 4.6 s |
 
-Storing 14,592 blocks took 3.0 s. The row-checked run (2,048 tokens, no window) matched 24,514,560 rows and read nothing from the SSD.
+The row-checked run (2,048 tokens, no window) matched 24,514,560 rows and read nothing from the SSD.
 
-**What this does and does not show.** With the blocks on the SSD the real model runs at the speed it had with the blocks in memory. But at this context the SSD is hardly read: the eight VRAM caches together hold 32,768 blocks and the whole run wrote 14,592, so almost every read is served from VRAM. These runs show that the write path, the eviction to the SSD and the few reads that happened do no harm. They do not measure the real model under SSD read load. That needs a longer context or smaller VRAM caches.
+The real model's logits have not been compared between the SSD and memory stores; that comparison was made on the synthetic model only.
 
 ## Findings
 
@@ -122,7 +135,7 @@ Storing 14,592 blocks took 3.0 s. The row-checked run (2,048 tokens, no window) 
   - The library reads the addresses and places the two queues on contiguous runs, for the deepest queue that fits, from 2,048 down to 64. A 64-deep queue needs one page each and always fits.
   - The module's queue call takes a `max_depth` so the caller can ask for a shallower queue than the module's default. This changed the local interface: `MFLASHKV_LOCAL_ABI` is now 2, and the module and both libraries must be rebuilt together.
   - If the first allocation holds less than depth 256, the library tries a 64 MiB one and uses it if it does better.
-- **Status.** Opens reliably. Inside llama.cpp the depth is 64 from the first allocation. The 64 MiB retry raised it to 128 in the two runs that used it: that allocation was scattered too, with 15,830 and 16,382 breaks in 16,384 pages. So the retry helps a little and does not solve it.
+- **Status.** Opens reliably. Inside llama.cpp the depth is 64 from the first allocation. The 64 MiB retry usually raises it to 128 and once did not: that allocation is scattered too, with 11,731 to 16,382 breaks in 16,384 pages. The queue also now shares its allocation with the PRP lists of finding 10, one page per queue slot, which limits a 2 MiB allocation to depth 256. With one command per block the depth matters much less than it did.
 
 ### 5. Writes with Force Unit Access were 24 times slower
 
@@ -156,22 +169,46 @@ These are recorded in [MODELS.md](MODELS.md#on-amd-radeon-gpus) and listed here 
 - A model spread over several GPUs has sparse layers on all of them, so the pager keeps one VRAM cache per GPU.
 - In tensor-split mode the pager is switched off.
 
+### 10. One NVMe command per 4 KiB page made SSD reads four times too slow
+
+- **Symptom.** A 64 KiB block read from the SSD cost about 320 µs inside llama.cpp, on the synthetic and the real model alike, against 73 µs on the RTX 4080 machine.
+- **Established.** The store issued 16 commands per block, and the queue of finding 4 holds only 63 or 127 at a time, so a read of many blocks took many passes over the queue. This drive takes 64 pages in one command.
+- **Change.**
+  - A request has a page count ([IoRequest::pages](include/mflashkv/batch.hpp)). For more than two pages the GPU writes a PRP list naming them. Each queue slot owns one list page, in spare pages of the queue allocation, so on Radeon the lists are uncached GPU memory like the queue.
+  - The module reports the controller's transfer limit through the queue call and the library never exceeds it.
+  - The KV stores send a block as one request on a single drive. With several drives they still send one per page, because the stripe unit is one 4 KiB block.
+  - The simulated SSD in [tests/local_protocol_test.cc](tests/local_protocol_test.cc) follows PRP lists, with a test of mixed 1, 2, 3, 5 and 16-page requests over several waves and queue wraps.
+- **Measured.** How many commands a read is split into, on the same two cases:
+
+  | About this many commands per read | Synthetic M3: prompt, per token | Real M3, VRAM 512: prompt, per token |
+  |---|---|---|
+  | 1 (one per block) | 387 tok/s, 37.2 ms | 196 tok/s, 122.0 ms |
+  | 8 | 383 tok/s, 37.2 ms | 194 tok/s, 122.4 ms |
+  | 32 | 378 tok/s, 44.3 ms | 192 tok/s, 135.0 ms |
+  | 127 | 369 tok/s, 44.3 ms | 189 tok/s, 137.9 ms |
+
+  Fewer, larger commands were at least as fast in every case, so the store always uses the largest command the drive takes and the setting used for this sweep was removed again.
+- **A wrong turn.** The first run with one command per block showed 60.5 ms per token on the synthetic model, slower than the 44.2 ms before. That led to splitting small reads into many small commands, on the idea that the drive works on separate commands in parallel but not inside one. The sweep refuted it, and the 60.5 ms did not come back in two later runs of the same configuration (37.2 ms). Its cause is unknown.
+- **Status.** Done on HIP. The CUDA side shares the code and has not been run with it.
+
 ## Tools added for bring-up
 
 | Tool | What it is for |
 |---|---|
 | [tests/local_host_probe.cc](tests/local_host_probe.cc), `make probe` | Drives one SSD from the CPU alone: read, write, read back, compare. Separates a drive or module problem from a GPU problem. |
-| `MFLASHKV_DEBUG=1` (HIP) | Prints how fragmented the queue memory is, where the queues were placed and the depth they hold, and at close the first queue entries and the link's counters. |
+| `MFLASHKV_DEBUG=1` (HIP) | Prints how fragmented the queue memory is, the queue depth, how many pages one command carries, and at close where the queues were placed, their first entries and the link's counters. |
 
 ## Open items
 
-1. **Queue depth inside llama.cpp.** A 64-deep queue issues 63 commands per wave, about 4 blocks of 64 KiB. Reading cost about 325 µs per block there, against 73 µs on the RTX 4080 machine. The 64 MiB retry only reaches depth 128. Options, in order of effort: open the SSD before the model loads; use several queue pairs; issue one NVMe command per block with a PRP list instead of one per 4 KiB page; peer DMA (item 5).
-2. **The real MiniMax-M3 under SSD read load.** The runs so far read at most 3,563 blocks from the SSD. A longer context, or VRAM caches small enough that reads miss them, is needed. Real text instead of random tokens is still unmeasured as well.
-3. **Why registered host memory fails as queue memory on Radeon.** See finding 3.
-4. **A row-verified run that reads from the SSD.** It needs a context long enough, or caches small enough, that verified reads miss both caches.
-5. **Peer DMA into VRAM.** The SSD currently reads and writes system RAM in every case. With peer DMA allowed between the SSD and a GPU, the queue would stay in VRAM and be contiguous.
-6. **The CUDA side after the shared changes.** The ABI change, the `fua` option and the store's no-FUA writes have not been run on the RTX 4080 and its SSD.
-7. **More than one SSD.** Striping on HIP compiles and shares the code path used here, but has only run with one drive.
+1. **The remaining gap per token under read load.** On the real model with small VRAM caches a token costs 122 ms on the SSD against 89 ms from memory. A block read costs about 85 µs against 51 µs. What is left has not been broken down: SSD latency, the passes over a 128-deep queue, and the host thread that relays doorbells all take part.
+2. **Longer contexts and real text.** Every run is 8,192 random tokens. How often a trained model on real text reads old blocks, and so how large the VRAM caches must be, is unmeasured.
+3. **The real model's logits through the SSD** have not been compared with the memory store's. The synthetic model's are bit-identical.
+4. **Why registered host memory fails as queue memory on Radeon.** See finding 3.
+5. **A row-verified run that reads from the SSD.** It needs a context long enough, or caches small enough, that verified reads miss both caches.
+6. **Peer DMA into VRAM.** The SSD currently reads and writes system RAM in every case. With peer DMA allowed between the SSD and a GPU, the queue would stay in VRAM and be contiguous.
+7. **The CUDA side after the shared changes.** The interface change, the `fua` option, the stores' writes without it and one command per block have not been run on the RTX 4080 and its SSD.
+8. **More than one SSD.** Striping on HIP compiles and shares the code path used here, but has only run with one drive, and a stripe of several drives still issues one command per page.
+9. **One slow run that did not repeat.** See the wrong turn in finding 10.
 
 ## Reproducing
 

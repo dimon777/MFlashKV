@@ -59,6 +59,8 @@ module_param(rd_atomic,uint,0400);
 /* Runtime depths share one endpoint ABI. DRAM queues and payload pools
  * are sized by each QID's actual depth; HBM buffers keep the ABI maximum. */
 static unsigned int queue_depth=256;
+/* Most 4 KiB pages in one command, from each controller's MDTS. */
+static unsigned int max_transfer_pages[MFLASHKV_MAX_TARGETS];
 static unsigned int queue_count=MFLASHKV_QPS;
 module_param(queue_count,uint,0400);
 MODULE_PARM_DESC(queue_count,"NVMe I/O queue pairs to create (1..160), default 160");
@@ -285,6 +287,8 @@ static int nvme_start(struct kt_target *t,unsigned int index)
     ret=admin_submit(t,&cmd);if(ret)return ret;
     ctrl=t->admin+2*PAGE_SIZE;memcpy(serial,ctrl->sn,20);strim(serial);
     if(strcmp(serial,serials[index]))return -ENODEV;
+    /* MDTS counts in units of the minimum page size, 4 KiB here; zero is no limit. */
+    max_transfer_pages[index]=(ctrl->mdts && ctrl->mdts<10)?1U<<ctrl->mdts:1024;
     memset(ctrl,0,PAGE_SIZE);cmd.identify.cns=NVME_ID_CNS_NS;cmd.identify.nsid=cpu_to_le32(1);
     ret=admin_submit(t,&cmd);if(ret)return ret;
     ns=(void*)ctrl;fmt=nvme_lbaf_index(ns->flbas);

@@ -27,6 +27,9 @@ struct Stripe {
     StripeState* state = nullptr;
     uint32_t drives = 0;
     uint64_t block_count = 0; // drives times the smallest drive's blocks
+    // Most pages in one request. One when there are several drives: the stripe
+    // unit is one block, so a longer request would span drives.
+    uint32_t max_pages = 1;
     Stripe() = default;
     Stripe(const Stripe&) = delete;
     Stripe& operator=(const Stripe&) = delete;
