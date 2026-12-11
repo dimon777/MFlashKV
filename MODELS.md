@@ -118,9 +118,51 @@ With every block cached a single token costs what it costs with the memory store
 
 The host cache adds almost nothing behind the VRAM cache: a block the VRAM cache dropped has left the smaller host cache too. It can be small.
 
+**Room on the drive.** The pager numbered a block in the store by its first cell, so it used one number in 128 and a context of 262,144 tokens asked for 3.9 TB. The real model at `-c 262144` stopped with `cannot store 1 blocks of layer 0: No space left on device` once the conversation outgrew the drive: 67,000 tokens per TB. Blocks are now numbered in the order of their first use, and a cell that starts a block again keeps its number. A context of 262,144 tokens takes 30.6 GB and a 1 TB drive holds 8.5 million tokens. llama.cpp logs the cells of context that the drive holds when it opens it. On the real-shape model with the blocks in a file, the 98 blocks of the decode check took 22,344 blocks of the file, 98 for each of the 228 streams, and the logits are identical to the earlier run's.
+
 Storing is the slow part of a prompt on this drive: 4.3 s for 15,048 blocks, 283 microseconds per block or 220 MiB/s, against 0.9 s with the memory store. The decode check through the SSD, with 1,024 host and 4,096 VRAM blocks, took 87 s and its logits are 6.6e-5 from the unpaged ones, the same as with the memory store. These figures come from random weights. Trained weights will pick blocks differently, and the share of reads that reach the SSD will differ.
 
-Prompts are still 2.5 times slower than unpaged on this model. Of 5.9 s for the 8,192 tokens the pager's own work is 1.4 s: 0.9 s storing blocks and 0.5 s reading. The rest is the copy of the completed blocks' rows to the host and the attention call, which takes one query per row list. This model computes little per token, so the real model will show a smaller ratio.
+**Micro-batch size.** The work buffer of a prompt batch no longer grows with the context, so `-ub` can be raised. Real-shape model on an RTX 4080, memory store, 4,096 blocks in the host cache and in VRAM, window of 4,096 tokens, a prompt of 32,768 tokens:
+
+| `-ub` | Prompt before | Prompt now | GPU work buffer before | now |
+|---|---|---|---|---|
+| 512 | 732 tokens/s | 909 tokens/s | 429 MiB | 173 MiB |
+| 1,024 | 799 tokens/s | 1,056 tokens/s | 826 MiB | 300 MiB |
+| 2,048 | 869 tokens/s | 1,151 tokens/s | 1,652 MiB | 596 MiB |
+
+The pager read the same blocks before and after, to the block: 1,028,311 at 512, 813,345 at 1,024 and 666,433 at 2,048. At `-ub 2048` the buffer is 580 MiB with a prompt of 8,192 tokens and 644 MiB with 65,536, where it was 1,652 MiB at 32,768 and growing in proportion. What remains grows with `-ub` alone, apart from the attention mask of the 3 dense layers, which is llama.cpp's own: 2 bytes for every pair of a context token and a batch token.
+
+A larger batch also reads fewer blocks, because its tokens share them, and that is part of the gain.
+
+**On the Radeon GPUs a batch attends in calls of at most 512 tokens.** A kernel launch takes at most 65,535 slices in its last dimension, and the vector attention kernel that ROCm uses makes one per token, head group and query head: 64 per token. A batch of 1,024 tokens or more stopped with `ROCm error: invalid configuration argument`. The graph now gives attention the columns of at most 512 tokens per call, on every backend. On the RTX 4080 that costs nothing: 1,134 tokens per second at `-ub 2048` against 1,151 in one call.
+
+The real model on the 8 Radeon GPUs, memory store, window of 4,096 tokens, a prompt of 32,768 tokens and then 100 single tokens:
+
+| `-ub` | Blocks in each VRAM cache | Prompt | Single token |
+|---|---|---|---|
+| 512 | 1,040 | 178 tokens/s | 78.4 ms |
+| 512 | 8,192 | 225 tokens/s | 71.4 ms |
+| 1,024 | 1,040 | 237 tokens/s | 77.9 ms |
+| 2,048 | 1,040 | 270 tokens/s | 78.6 ms |
+| 2,048 | 4,096 | 297 tokens/s | 72.2 ms |
+| 2,048 | 8,192 | 305 tokens/s | 71.4 ms |
+
+At `-ub 512` and 8,192 blocks a prompt of 8,192 tokens runs at 232 tokens per second, so the prompt speed no longer falls with the context while the blocks stay cached. The GPU work buffers at `-ub 2048` are 1,865 MiB on the first GPU, 2,330 MiB on the last and about 950 MiB on the others, against 458, 583 and 245 MiB at 512. Micro-batches above 512 have not been run on the real model with the blocks on an SSD, nor beyond this context.
+
+Before the change the work buffer of one of these GPUs at `-ub 512` was 727 MiB with a prompt of 8,192 tokens, and a server run stopped at 60,681 tokens when it asked for 4,600 MiB on a GPU that did not have it: `cudaMalloc failed: out of memory`, then `Compute error`. Now it is 215 MiB at 8,192 tokens, 245 MiB at 32,768 and 400 MiB at 61,440, where the prompt runs at 197 tokens per second with 4,096 blocks in each VRAM cache.
+
+| Check after the change, real-shape model on CUDA | Result |
+|---|---|
+| Decode check at a batch of 512, paged with the VRAM cache, against the logits recorded before the change | The same bytes |
+| The same with `LLAMA_KV_PAGER_VERIFY=1` | All 1,961,895,296 rows and all positions match, and the logits are the same bytes again |
+| Decode check at a batch of 2,048, paged against unpaged | 7.9e-5. Unpaged at 2,048 against unpaged at 512 is 6.9e-5 |
+| The same with a window of 2,304 rows, against paged without a window | The same bytes |
+| Small models, batches of 64 and 256, CPU and CUDA: paged and verified, and windowed, against unpaged | 1.0e-7 to 1.2e-7 |
+| `test-llama-archs`, unpaged, paged, 24-block cache, window, VRAM cache, CPU and CUDA | Pass |
+
+The unpaged run at a batch of 2,048 needed a work buffer of 5,492 MiB for a context of 16,384 tokens.
+
+Prompts are still slower than unpaged on this model, 2.5 times before this change. Of 5.9 s for the 8,192 tokens the pager's own work is 1.4 s: 0.9 s storing blocks and 0.5 s reading. The rest is the copy of the completed blocks' rows to the host and the attention call, which takes one query per row list. This model computes little per token, so the real model will show a smaller ratio.
 
 These figures use the memory store. A read that misses both caches goes to the SSD, and that cost is not measured for this model.
 
@@ -144,8 +186,28 @@ The error of 1e-7 is rounding. Unpaged batches differ from unpaged single tokens
 - **A large batch reserves a lot of memory.** Up to 512 MiB per head group at a batch of 512, for the blocks its tokens may pick. A smaller batch size bounds it. This worst case stays.
 - **The real model has only run at a short context with random tokens.** Up to 12,576 tokens, with every block in a cache. The block choices of trained weights on real text at a long context, and so the share of reads that reach an SSD, are not measured.
 - **Prompts are slower through the pager.** 2.5 times on the real-shape model, see Speed above. Single tokens are not.
-- **A read larger than the VRAM cache uses the host cache.** When the tokens of a batch may pick more blocks in one layer than `LLAMA_KV_PAGER_VRAM_SLOTS` holds, that batch reads through the host cache, at the host cache's speed. Single tokens still use the VRAM cache. The VRAM cache holds at most 16.7 million rows, 131,000 blocks of 128 tokens or 8 GiB.
+- **A read larger than the VRAM cache uses the host cache.** When the tokens of a batch may pick more blocks in one layer than `LLAMA_KV_PAGER_VRAM_SLOTS` holds, that batch reads through the host cache, at the host cache's speed. Single tokens still use the VRAM cache. The VRAM cache holds at most 16.7 million rows, 131,000 blocks of 128 tokens or 8 GiB. The default size avoids this, see the note below.
 - **Tensor-split mode runs unpaged.** With llama.cpp's split mode `tensor`, which spreads each tensor over several GPUs, the pager is off and a window is ignored. The usual layer split is paged, with one VRAM cache per GPU.
+
+**Note: the size of the VRAM cache.** Leave `LLAMA_KV_PAGER_VRAM_SLOTS` unset. llama.cpp then sizes the cache of each GPU for the model and the context and logs the size at startup. It takes the largest of:
+
+- **One read of a prompt batch.** A layer's read may need every block of the context for each of the 4 head groups: 4 × (`-c` ÷ 128) blocks, or 64 per token of the batch if that is less. A cache below this sends the batch through the host cache once the conversation passes slots × 32 tokens. On the real model at a prompt of 8,192 tokens that path ran at 112 tokens per second against 221.
+- **One token in every sparse layer of the GPU.** A token reads up to 64 blocks per sparse layer: 3,648 blocks where all 57 layers are on one GPU. A cache below this is refilled for every token. On the real-shape model, 1,024 slots gave 66.7 ms per token and no cache hits, against 18.0 ms at 3,648.
+- **4,096 blocks.** The two needs above are the least that works. At a context of 32,768 tokens on 8 GPUs they come to 1,040 blocks, and the layers of a GPU then evict each other's blocks: see the table under Micro-batch size.
+
+| Context (`-c`) | Blocks per GPU | VRAM per GPU |
+|---|---|---|
+| Up to 131,072 | 4,096 | 256 MiB |
+| 262,144 | 8,192 | 512 MiB |
+| 1,048,576 | 32,768 | 2 GiB |
+
+A larger cache than this keeps more of the conversation in VRAM and misses less, up to the blocks of all the sparse layers of a GPU: about 32 × (tokens ÷ 128) per GPU on 8 GPUs. Set the variable to use the memory a GPU has left.
+
+A value set below the first two needs still works and prints a warning that names the value to use. `LLAMA_KV_PAGER_VRAM_SLOTS=0` turns the VRAM cache off, which the runs called "host cache only" in this file had by leaving it unset. If the cache does not fit in a GPU's memory, llama.cpp says so and uses the host cache alone: set a lower value then.
+
+The size comes from the model's graph, which gives the pager one number, so the pager has no model in it. Only the MiniMax-M3 hook gives it. Qwen4 keeps the VRAM cache off unless the variable is set: at a 1M-token context its need is 262,144 blocks, 2 GiB, and that default has not been run on the 16 GB GPU its figures come from.
+
+The need grows with the context. Splitting a batch's read into parts that fit a smaller cache would remove that, and is not done.
 
 ### On AMD Radeon GPUs
 
@@ -202,7 +264,7 @@ The decode check ran with `block=128 batch=512 nostate`, 13,536 tokens of 200,06
 **Work outside the graph file**
 
 - **A window for some layers only.** Done. The K/V cache takes a filter that names the windowed layers, and the others keep a row per cell. The three dense layers' K/V stays at 6 GiB for a 1M-token context.
-- **Selection temporaries during a prompt.** The stock graph scores every position for every token of a batch. Its score and visibility tensors grow with context × batch size: several GiB per layer at a 1M-token context and a batch of 512. A small batch size works around this. A selection that scores blocks instead of positions would remove it, and is separate work.
+- **Selection temporaries during a prompt.** Done. The stock graph scores every position for every token of a batch and adds a visibility mask of the same shape, so both grew with context × batch size. A paged batch now scores 128 tokens at a time, or a sixteenth of the batch if that is more, and hides whole blocks through the block bias in place of the mask per position. That is the same selection: before a token's own block every position of a block is visible, after it none is, and the own block is forced. See Micro-batch size above. A model that forces no local block, or that attends through a sliding window, keeps the mask per position.
 - **Blocks read by one batch.** The read for a batch reserves room for 16 blocks per token and head group, up to every block of the context: 512 MiB per group at a batch of 512. A small batch size bounds this too. `LLAMA_KV_PAGER_VERIFY=1` also copies every picked row of the batch from the K/V tensor. On the real-shape model a verified run with the VRAM cache stopped at a batch of 512 and passed at 128. The cause was not captured, and those copies, about 4 GiB for such a batch, are the likely one.
 - **The selection index** is 14 KiB per token, 14 GiB at 1M tokens, and is not paged.
 
