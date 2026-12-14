@@ -232,6 +232,16 @@ With `LLAMA_KV_PAGER_VERIFY=1` all 24,514,560 rows read through the pager matche
 
 The decode check ran with `block=128 batch=512 nostate`, 13,536 tokens of 200,064 logits each. Its logits do not separate rounding from an error on this model: two unpaged runs with batches of 512 and 256 differ by a median of 4.3e-4 per token and agree on the top token for 91.0% of the tokens. Paged against unpaged differs by 4.5e-4 and agrees for 91.1%. Paged with and without the window gives the same bytes. The tokens are random, which makes the logits this sensitive.
 
+**Vulkan on the same GPUs.** The fork built with `-DGGML_VULKAN=ON` pages too: the Vulkan backend has the attention that reads K/V through a row list, and the pager fills its VRAM cache through the backend's own calls. `test-llama-archs` passes there for both models, unpaged, verified, with a 24-block cache, the window and the VRAM cache, on both drivers below. A Vulkan build has no `ssd:` store, which needs CUDA or ROCm, so these runs use the memory store. The system driver, RADV of Mesa 25.0.7, reports no cooperative matrices for these GPUs. RADV of Mesa 26.3.2 reports `KHR_coopmat`. It was built alone into a folder of its own, with Mesa's bundled libdrm linked in, and chosen for a run with `VK_DRIVER_FILES`. The real model, with 4,096 blocks in each VRAM cache where paged, single token and prompt:
+
+| | Vulkan, Mesa 25.0.7 | Vulkan, Mesa 26.3.2 | ROCm |
+|---|---|---|---|
+| Unpaged, prompt of 8,192 tokens, `-ub 512` | 122.4 ms, 151 tokens/s | 114.3 ms, 263 tokens/s | 48.4 ms, 316 tokens/s |
+| Paged, the same prompt | 135.5 ms, 142 tokens/s | 122.3 ms, 214 tokens/s | 65.1 ms, 221 tokens/s |
+| Paged, prompt of 32,768 tokens, `-ub 2048`, window of 4,096 tokens | 144.7 ms, 203 tokens/s | 133.8 ms, 306 tokens/s | 72.2 ms, 297 tokens/s |
+
+With cooperative matrices a paged prompt runs as fast on Vulkan as on ROCm. A single token still takes about twice as long, paged or not, and the cause is not profiled. Paging costs less on Vulkan, 7 to 11% of a single token against 35% on ROCm. The paged runs read the same blocks everywhere: 705,744, 706,122 and 705,184 for the last row.
+
 **The other models on one GPU**, a prompt of 8,192 tokens and then 300 single tokens:
 
 | | Unpaged | Paged, host cache | Paged, VRAM cache |
